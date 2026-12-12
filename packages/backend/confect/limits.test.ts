@@ -8,8 +8,10 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { api } from "../convex/_generated/api";
 import schema from "../convex/schema";
+import { FREE_CAPTURE_CONFIG } from "./lib/captures";
 import { perUserBurst } from "./lib/limits";
 import { runEdge } from "./lib/runEdge";
+import { reader } from "./limits";
 import { rateLimiter } from "./receiptScan";
 import { authenticatedAs, grantPro, seedAuthUser } from "./test.helpers";
 
@@ -41,6 +43,23 @@ describe("limits.mine", () => {
             csvImport: null,
             pro: false,
             receiptScan: { capacity: 10, kind: "token bucket", value: 7 },
+        });
+    });
+
+    it("a free account's captures left count what its window already spent", async () => {
+        const t = harness();
+        const asUser = authenticatedAs(t, await seedAuthUser(t));
+        const key = await asUser.run(async (ctx) => (await ctx.auth.getUserIdentity())?.tokenIdentifier);
+        await t.run((ctx) =>
+            reader.limit(ctx, "capturesFree", { config: { ...FREE_CAPTURE_CONFIG, rate: 30 }, count: 5, key })
+        );
+
+        const limits = await asUser.query(api.limits.mine, {});
+
+        expect(limits?.captures).toMatchObject({
+            capacity: FREE_CAPTURES,
+            rate: FREE_CAPTURES,
+            value: FREE_CAPTURES - 5,
         });
     });
 
