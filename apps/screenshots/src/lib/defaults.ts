@@ -220,6 +220,7 @@ export const DEFAULT_PROJECT: ProjectState = {
   appIcon: "",
   slidesByDevice: {
     iphone: makeStarterSlides(),
+    "iphone-treatment": makeStarterSlides(),
     android: makeStarterSlides(),
     ipad: ipadStarter(),
     "ipad-landscape": ipadLandscapeStarter(),

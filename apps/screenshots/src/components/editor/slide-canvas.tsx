@@ -90,7 +90,8 @@ function getFrameAspect(device: Device, orientation: Orientation) {
   if (bezel) return bezel.aspect;
   if (isCreative(device)) return MK_RATIO;
   switch (device) {
-    case "iphone":      return MK_RATIO;
+    case "iphone":
+    case "iphone-treatment": return MK_RATIO;
     case "android":     return 9 / 19.5;
     case "ipad":        return IPAD_RATIO;
     case "ipad-landscape": return IPAD_L_RATIO;
@@ -151,6 +152,7 @@ export function getFrameForDevice(device: Device, orientation: Orientation): {
   }
   switch (device) {
     case "iphone":
+    case "iphone-treatment":
       return { Comp: Phone, widthFn: phoneW, smallWidthFn: phoneWSmall };
     case "ipad":
       return { Comp: IPad, widthFn: ipadW, smallWidthFn: (cW, cH) => ipadW(cW, cH, 0.6) };
@@ -887,7 +889,7 @@ function lightFrameFor(device: Device, orientation: Orientation, scene: Scene) {
   }
   if (isDuoDevice(device)) return LIGHT_DUO_FRAMES[device] ?? null;
   if (orientation !== "portrait") return null;
-  if (device === "iphone") return { Comp: LightPhone, aspect: LIGHT_ASPECT.iphone };
+  if (device === "iphone" || device === "iphone-treatment") return { Comp: LightPhone, aspect: LIGHT_ASPECT.iphone };
   if (device === "android") return { Comp: LightAndroidPhone, aspect: LIGHT_ASPECT.android };
   return null;
 }
