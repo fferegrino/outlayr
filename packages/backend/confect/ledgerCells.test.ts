@@ -537,6 +537,29 @@ describe("ledger cells", () => {
                       restoredAt: undefined,
                       updatedAt: 1,
                   },
+                  // Left alone after the seed, so the follow-up must skip it as held.
+                  {
+                      ...seedEntry,
+                      deletedAt: null,
+                      fields: { ...seedEntry.fields, accountId: "bank", date: FIRST_DAY, recurringType: 1 },
+                      localId: "lease",
+                      restoredAt: undefined,
+                      updatedAt: 1,
+                  },
+                  // `pullRecent` reads dates below +Infinity, so this row reaches the browser only through the pull.
+                  {
+                      ...seedEntry,
+                      deletedAt: null,
+                      fields: {
+                          ...seedEntry.fields,
+                          accountId: "bank",
+                          date: Number.POSITIVE_INFINITY,
+                          recurringType: 0,
+                      },
+                      localId: "far-future",
+                      restoredAt: undefined,
+                      updatedAt: 1,
+                  },
               ]
             : [];
         // A contiguous run of rows the seed holds, so some pages scan nothing but held rows.
@@ -594,11 +617,12 @@ describe("ledger cells", () => {
             accounts: await ctx.db.query("accounts").collect(),
             transactions: await ctx.db.query("transactions").collect(),
         }));
+        const untouched = new Set(["far-future", "lease", "rent"]);
         const recent = stored.transactions.filter(
-            (doc) => doc.deletedAt === null && doc.seq <= through && doc.date >= since
+            (doc) => doc.deletedAt === null && doc.seq <= through && doc.date >= since && !untouched.has(doc.localId)
         );
         const old = stored.transactions.filter(
-            (doc) => doc.deletedAt === null && doc.date < since && doc.localId !== "rent"
+            (doc) => doc.deletedAt === null && doc.date < since && !untouched.has(doc.localId)
         );
         const [editMe, moveBack, deleteMe] = recent;
         const [moveForward, deleteOld] = old;
@@ -634,6 +658,7 @@ describe("ledger cells", () => {
             seeded?: { since: number; tables: typeof seedTables; through: number }
         ) => {
             const held = new Map(start);
+            const sent = new Set<string>();
             let cursor = 0;
             let returned = 0;
             let pages = 0;
@@ -649,6 +674,9 @@ describe("ledger cells", () => {
                     throw new Error("the pull was refused");
                 }
                 returned += answer.rows.length;
+                for (const row of answer.rows) {
+                    sent.add(keyOf(row));
+                }
                 if (answer.rows.length === 0 && answer.hasMore) {
                     empty += 1;
                 }
@@ -663,7 +691,7 @@ describe("ledger cells", () => {
                 }
             }
             expect(pages).toBeLessThan(MAX_PAGES);
-            return { empty, held, returned };
+            return { empty, held, returned, sent };
         };
 
         const seeded = await pullAll(seedCopy, { since, tables: seedTables, through });
@@ -672,6 +700,9 @@ describe("ledger cells", () => {
             [...rows.entries()].sort(([left], [right]) => left.localeCompare(right));
 
         expect(sorted(seeded.held)).toStrictEqual(sorted(full.held));
+        // Exactly what the seed lacked or what changed after it: a held row sent again means the filter drifted.
+        const owed = [...full.held].flatMap(([key, row]) => (!seedCopy.has(key) || row.seq > through ? [key] : []));
+        expect([...seeded.sent].sort()).toStrictEqual(owed.sort());
         expect(seeded.returned).toBeLessThan(full.returned);
         expect(seeded.empty).toBeGreaterThan(0);
     });
