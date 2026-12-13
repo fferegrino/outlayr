@@ -82,7 +82,7 @@ export function useCategoryWrites() {
 
     const remove = (id: string) => {
         flushHeldDelete?.();
-        const deletion = deletionOf(ledger.books, id);
+        const deletion = deletionOf(committer.current().books, id);
         if (!deletion) {
             return;
         }
