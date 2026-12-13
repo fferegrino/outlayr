@@ -82,15 +82,16 @@ export function Accounts({ addMenu, onAddGoal, onSelect, selectedId, toggle }: A
         rows,
     } = useAccountList();
     const sortMenu = useSortMenu(rows.length);
-    // The order the list draws: assets, then what people owe, then what is owed, then settled.
-    // Everything else leads elsewhere.
+    // The order the list draws, minus the settled rows under the collapsed section: tapping a settled row can
+    // select it, but it is never the fallback that lands where nothing shows.
     const selectableIds = [
         ...assets.map((account) => account.id),
         ...debts.owedToYou.map((row) => row.account.id),
         ...goingOutRows(debts).map((row) => row.account.id),
-        ...debts.settled.map((row) => row.account.id),
     ];
-    const selected = wide ? selectedOrFirst(selectedId, selectableIds) : null;
+    const settledIds = new Set(debts.settled.map((row) => row.account.id));
+    const settledPick = selectedId !== null && settledIds.has(selectedId) ? selectedId : null;
+    const selected = wide ? (settledPick ?? selectedOrFirst(selectedId, selectableIds)) : null;
 
     const openEditor = (id: string) => {
         router.push({
@@ -144,12 +145,13 @@ export function Accounts({ addMenu, onAddGoal, onSelect, selectedId, toggle }: A
         </View>
     );
 
-    if (selected === null) {
+    // Settled rows are never the fallback pick, but they still need the split so a tap opens them beside the list.
+    if (!wide || (selected === null && debts.settled.length === 0)) {
         return list;
     }
     return (
         <ListDetail
-            detail={<AccountDetail id={selected} key={selected} />}
+            detail={selected === null ? null : <AccountDetail id={selected} key={selected} />}
             list={list}
             selection={{ select: onSelect, selectedId: selected }}
         />
