@@ -1,7 +1,8 @@
 import { useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 
-import { chooseConsent, readConsent, subscribeConsent } from "./analytics";
+import { askForConsent, chooseCookies } from "./affiliate";
+import { subscribeConsent } from "./analytics";
 
 export interface ConsentBannerLabels {
     allow: ReactNode;
@@ -11,8 +12,8 @@ export interface ConsentBannerLabels {
 }
 
 export function ConsentBanner({ labels, privacyLink }: { labels: ConsentBannerLabels; privacyLink: ReactNode }) {
-    const consent = useSyncExternalStore(subscribeConsent, readConsent, () => null);
-    if (consent !== "pending") {
+    const asking = useSyncExternalStore(subscribeConsent, askForConsent, () => false);
+    if (!asking) {
         return null;
     }
     return (
@@ -29,14 +30,14 @@ export function ConsentBanner({ labels, privacyLink }: { labels: ConsentBannerLa
             <div className="mt-4 grid grid-cols-2 gap-2">
                 <button
                     className="fluid border-border hover:bg-foreground/5 rounded-full border px-3 py-2 text-sm font-semibold active:scale-[0.98]"
-                    onClick={() => chooseConsent(false)}
+                    onClick={() => chooseCookies(false)}
                     type="button"
                 >
                     {labels.decline}
                 </button>
                 <button
                     className="fluid bg-foreground text-background rounded-full px-3 py-2 text-sm font-semibold hover:opacity-90 active:scale-[0.98]"
-                    onClick={() => chooseConsent(true)}
+                    onClick={() => chooseCookies(true)}
                     type="button"
                 >
                     {labels.allow}

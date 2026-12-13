@@ -1,4 +1,4 @@
-import { startAffiliateTag } from "@outlayr/shared/affiliate";
+import { askForConsent, chooseCookies, startAffiliateTag } from "@outlayr/shared/affiliate";
 import { chooseConsent, readConsent, startAnalytics, subscribeConsent } from "@outlayr/shared/analytics";
 import * as Effect from "effect/Effect";
 
@@ -20,7 +20,7 @@ const select = choice?.querySelector("select");
 function showConsent() {
     const consent = readConsent();
     if (banner) {
-        banner.hidden = consent !== "pending";
+        banner.hidden = !askForConsent();
     }
     if (choice && select) {
         choice.hidden = consent === null;
@@ -31,7 +31,7 @@ function showConsent() {
 banner?.addEventListener("click", ({ target }) => {
     const button = target instanceof Element ? target.closest<HTMLElement>("[data-consent-choice]") : null;
     if (button) {
-        chooseConsent(button.dataset.consentChoice === "granted");
+        chooseCookies(button.dataset.consentChoice === "granted");
     }
 });
 select?.addEventListener("change", () => chooseConsent(select.value === "granted"));
