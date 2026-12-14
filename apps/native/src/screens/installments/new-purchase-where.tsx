@@ -1,4 +1,5 @@
 import CreditCardAddIcon from "@hugeicons-pro/core-stroke-rounded/CreditCardAddIcon";
+import ScanIcon from "@hugeicons-pro/core-stroke-rounded/ScanIcon";
 import ShopSignIcon from "@hugeicons-pro/core-stroke-rounded/ShopSignIcon";
 import { HugeiconsIcon } from "@hugeicons/react-native";
 import type { IconSvgElement } from "@hugeicons/react-native";
@@ -15,7 +16,7 @@ import { useRef, useState } from "react";
 import { ScrollView, View } from "react-native";
 
 import { AccountTile } from "@/components/account-tile";
-import { ChoiceRow } from "@/components/list/list-row";
+import { ChoiceRow, LinkRow } from "@/components/list/list-row";
 import { addInstallmentApp, InstallmentAppMark } from "@/components/transaction-form/stage/step-account-installments";
 import { useDatabase } from "@/contexts/local-data-context";
 import type { Account } from "@/data/accounts-core";
@@ -40,10 +41,11 @@ interface NewPurchaseWhereProps {
     accounts: readonly Account[];
     onContentHeight: (height: number) => void;
     onPick: (account: Account) => void;
+    onScan: () => void;
     selectedId: string | null;
 }
 
-export function NewPurchaseWhere({ accounts, onContentHeight, onPick, selectedId }: NewPurchaseWhereProps) {
+export function NewPurchaseWhere({ accounts, onContentHeight, onPick, onScan, selectedId }: NewPurchaseWhereProps) {
     const db = useDatabase();
     const t = useTranslation();
     const runFlow = useAtomCommand(voidAppFlowCommand);
@@ -153,6 +155,7 @@ export function NewPurchaseWhere({ accounts, onContentHeight, onPick, selectedId
                     onPress={create}
                     selected={false}
                 />
+                <LinkRow leading={<RowIcon icon={ScanIcon} />} onPress={onScan} title={t("installments.scan.import")} />
             </View>
         </ScrollView>
     );
