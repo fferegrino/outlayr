@@ -217,8 +217,22 @@ export const trialIneligible = Effect.fn("RevenueCat.trialIneligible")(function*
 const basePlanOf = (pack: PurchasesPackage) =>
     pack.product.subscriptionOptions?.find((option) => option.isBasePlan) ?? null;
 
+const subscriptionIdOf = (productId: string) => productId.split(":")[0] ?? productId;
+
+// Across subscriptions, time proration: CHARGE_PRORATED_PRICE fails when the new plan costs less per month.
+// Between base plans of one subscription Play accepts only full price or WITHOUT_PRORATION, which bills at renewal.
+export const replacementModeOf = (replaces: string, pack: PurchasesPackage) =>
+    subscriptionIdOf(replaces) === subscriptionIdOf(pack.product.identifier)
+        ? Purchases.STORE_REPLACEMENT_MODE.WITHOUT_PRORATION
+        : Purchases.STORE_REPLACEMENT_MODE.WITH_TIME_PRORATION;
+
+/** A switch within one tier, such as yearly to monthly: the plan held before still grants everything it does. */
+export function changesPeriodOnly(replaces: string | null, pack: PurchasesPackage): boolean {
+    const before = replaces === null ? undefined : planOfProduct(replaces)?.tier;
+    return before !== undefined && before === planOfProduct(pack.product.identifier)?.tier;
+}
+
 // Play keeps both subscriptions unless told which one replaces which; the App Store swaps within a group itself.
-// Time proration, because CHARGE_PRORATED_PRICE fails when the new plan costs less per month (yearly in Canada).
 // Play also offers a free phase by itself, so Android names its option: the trial on a buy, the base plan otherwise.
 export const purchaseAndCheck = Effect.fn("RevenueCat.purchaseAndCheck")(function* purchaseAndCheck(
     pack: PurchasesPackage,
@@ -229,8 +243,8 @@ export const purchaseAndCheck = Effect.fn("RevenueCat.purchaseAndCheck")(functio
         replaces === null || Platform.OS !== "android"
             ? null
             : {
-                  oldProductIdentifier: replaces,
-                  replacementMode: Purchases.STORE_REPLACEMENT_MODE.WITH_TIME_PRORATION,
+                  oldProductIdentifier: subscriptionIdOf(replaces),
+                  replacementMode: replacementModeOf(replaces, pack),
               };
     const option = Platform.OS === "android" ? (trialOption ?? basePlanOf(pack)) : null;
     const purchase =
