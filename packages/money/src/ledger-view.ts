@@ -31,7 +31,7 @@ import {
 import type { OffsetAt } from "./ledger-zone";
 import { lastBy } from "./memo";
 import { P2P_RATE_TYPES } from "./rates";
-import { landingDate, RECURRING_TYPE } from "./recurrence";
+import { RECURRING_TYPE, stepWall } from "./recurrence";
 import { roundMoney } from "./round";
 import { allocationsFor, partsByEntry } from "./split";
 import type { StoredPart } from "./split";
@@ -605,6 +605,19 @@ export function budgetStandings(books: BudgetBooks, currency: string, rates: Rat
     ];
 }
 
+// One step on the ledger's wall clock, as `landingDate` takes it: from the start of the day the row was dated.
+// UTC getters only, so the runtime's zone (the server's, then the browser's) never moves the day.
+function landsOnWall(row: Transaction, offsetAt: OffsetAt, today: number): Date {
+    const dated = row.date + offsetAt(row.date);
+    if (dated > today) {
+        return new Date(dated);
+    }
+    const midnight = dated - (((dated % DAY_MS) + DAY_MS) % DAY_MS);
+    const anchor = row.recurringAnchorDay ?? new Date(dated).getUTCDate();
+    const next = stepWall(midnight, row.recurringType, row.recurringCoefficient ?? 1, anchor);
+    return new Date(next ?? dated);
+}
+
 function scheduleOf(
     books: { categories: readonly Category[]; transactions: readonly Transaction[] },
     currency: string,
@@ -616,13 +629,16 @@ function scheduleOf(
     const scheduled = live(books.transactions)
         .filter((row) => row.recurringType > RECURRING_TYPE.none || row.date > now)
         .sort(bySeq);
+    // Ended schedules are dropped here on the ledger's days; the shared helper compares in the runtime's zone.
+    const todayKey = wallDay(today);
     const perMonth = monthlySubscriptionCost(
-        scheduled.map((row) => ({
-            ...row,
-            date: new Date(row.date),
-            recurringEndDate:
-                row.recurringEndDate === null ? null : wall(row.recurringEndDate, offsetAt(row.recurringEndDate)),
-        })),
+        scheduled
+            .filter(
+                (row) =>
+                    row.recurringEndDate === null ||
+                    isoDay(row.recurringEndDate, offsetAt(row.recurringEndDate)) >= todayKey
+            )
+            .map((row) => ({ ...row, date: new Date(row.date), recurringEndDate: null })),
         currency,
         rates,
         today
@@ -631,15 +647,7 @@ function scheduleOf(
         categories,
         charges: scheduled
             .map((row) => ({
-                landsOn: landingDate(
-                    {
-                        date: wall(row.date, offsetAt(row.date)),
-                        recurringAnchorDay: row.recurringAnchorDay ?? null,
-                        recurringCoefficient: row.recurringCoefficient,
-                        recurringType: row.recurringType,
-                    },
-                    today
-                ),
+                landsOn: landsOnWall(row, offsetAt, today.getTime()),
                 row,
             }))
             .sort((a, b) => a.landsOn.getTime() - b.landsOn.getTime()),
