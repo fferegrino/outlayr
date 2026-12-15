@@ -165,6 +165,7 @@ interface RowMetaProps {
     restated: boolean;
     stacked: boolean;
     subtitle: string;
+    title: string;
     unplaced: boolean;
 }
 
@@ -179,6 +180,7 @@ function RowMeta({
     restated,
     stacked,
     subtitle,
+    title,
     unplaced,
 }: RowMetaProps) {
     const t = useTranslation();
@@ -186,19 +188,23 @@ function RowMeta({
     const compact = use(CompactRowsContext);
     const showOriginal = restated && !use(AmountsHiddenContext);
     const detailsLine = details || (itemCount ? t("receipt.items", { count: itemCount }) : null);
+    // A fee row keeps its byline: it carries the only fee announcement.
+    const shownSubtitle = !fee && subtitle === title.trim() ? "" : subtitle;
     return (
         <>
             <View className="flex-row flex-wrap items-center gap-1.25">
-                <Text
-                    accessibilityLabel={fee ? t("log.row.feeIncluded", { subtitle }) : undefined}
-                    className={cn(
-                        compact ? COMPACT_ROW_TYPE.subtitle : ROW_TYPE.subtitle,
-                        future ? "text-subtle" : "text-muted"
-                    )}
-                    numberOfLines={stacked ? 2 : 1}
-                >
-                    {subtitle}
-                </Text>
+                {shownSubtitle === "" ? null : (
+                    <Text
+                        accessibilityLabel={fee ? t("log.row.feeIncluded", { subtitle: shownSubtitle }) : undefined}
+                        className={cn(
+                            compact ? COMPACT_ROW_TYPE.subtitle : ROW_TYPE.subtitle,
+                            future ? "text-subtle" : "text-muted"
+                        )}
+                        numberOfLines={stacked ? 2 : 1}
+                    >
+                        {shownSubtitle}
+                    </Text>
+                )}
                 {fee ? (
                     <HugeiconsIcon
                         color={future ? colors.subtle : colors.muted}
@@ -525,6 +531,7 @@ export function TransactionRow({
                     restated={original !== null}
                     stacked={stacked}
                     subtitle={byline}
+                    title={transaction.note}
                     unplaced={unplaced}
                 />
             </View>
