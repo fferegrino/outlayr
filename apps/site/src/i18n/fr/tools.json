@@ -258,6 +258,22 @@
       ],
       "faq": [
         {
+          "answer": "Saisissez ce que chacun a payé et le calculateur fait le reste. Par exemple, Ana a payé $90 de courses, Luis $30 d'essence et Marta rien. Le total est de $120, soit $40 chacun : Marta verse $40 à Ana et Luis lui verse $10.",
+          "question": "Comment répartir les dépenses entre 3 personnes ?"
+        },
+        {
+          "answer": "Divisez le revenu de chacun par le total. Par exemple, avec des salaires nets de $4,000 et $2,000 par mois, les parts sont de 67% et 33% : un loyer de $1,500 se répartit en $1,000 et $500. Ce calculateur partage à parts égales, faites donc ce calcul avant.",
+          "question": "Comment répartir les dépenses selon les revenus ?"
+        },
+        {
+          "answer": "Les couples choisissent souvent l'une de trois méthodes : moitié-moitié, au prorata des revenus ou tout depuis un compte joint. Choisissez celle que vous trouvez juste tous les deux, notez-la et revoyez-la quand l'un des revenus change.",
+          "question": "Comment partager les dépenses avec mon conjoint ou ma conjointe ?"
+        },
+        {
+          "answer": "Ajoutez les taxes et le pourboire avant de diviser. Par exemple, un dîner à $80 avec 8% de taxes et un pourboire de 20% sur les $80 revient à $102.40, environ $34.13 chacun à trois. Si une personne a tout payé, saisissez $102.40 pour elle, $0 pour les autres.",
+          "question": "Comment partager une addition avec pourboire et taxes ?"
+        },
+        {
           "answer": "Utilisez le calculateur une fois pour chaque partie du voyage, avec seulement les personnes présentes, puis additionnez ce que chacun doit.",
           "question": "Et si quelqu'un n'a fait qu'une partie du voyage ?"
         },
@@ -280,7 +296,7 @@
       },
       "lead": "Pour diviser l'addition d'un dîner ou partager les dépenses d'un voyage ou d'une colocation : indiquez ce que chacun a payé et voyez qui rembourse qui pour être quittes.",
       "meta": {
-        "description": "Pour partager l'addition d'un dîner, d'un voyage ou d'une colocation : indiquez ce que chacun a payé et voyez qui rembourse qui.",
+        "description": "Indiquez ce que chacun a payé pour un voyage, un dîner ou une colocation, et voyez qui rembourse qui. Aussi : selon les revenus, en couple ou avec pourboire.",
         "title": "Partager les dépenses : qui doit combien à qui · Outlayr"
       },
       "method": [

@@ -258,6 +258,22 @@
       ],
       "faq": [
         {
+          "answer": "Anota lo que pagó cada persona y la calculadora hace el resto. Por ejemplo, Ana pagó $90 del súper, Luis $30 de gasolina y Marta nada. El total es $120, así que a cada uno le tocan $40: Marta le paga $40 a Ana y Luis le paga $10.",
+          "question": "¿Cómo divido los gastos entre 3 personas?"
+        },
+        {
+          "answer": "Divide el ingreso de cada uno entre el total de los dos. Por ejemplo, con sueldos netos de $4,000 y $2,000 al mes, las partes son 67% y 33%: una renta de $1,500 queda en $1,000 y $500. Esta calculadora divide en partes iguales, así que calcula esto antes.",
+          "question": "¿Cómo divido los gastos según los ingresos?"
+        },
+        {
+          "answer": "Las parejas suelen elegir una de tres formas: mitad y mitad, en proporción a los ingresos o todo desde una cuenta conjunta. Elijan la que a los dos les parezca justa, anótenla y revísenla cuando cambie el ingreso de alguno.",
+          "question": "¿Cómo divido los gastos con mi esposo, esposa o pareja?"
+        },
+        {
+          "answer": "Suma los impuestos y la propina antes de dividir. Por ejemplo, una cena de $80 con 8% de impuestos y 20% de propina sobre los $80 da $102.40, unos $34.13 por persona entre tres. Si una persona pagó todo, anota $102.40 para ella y $0 para las demás.",
+          "question": "¿Cómo divido una cuenta con propina e impuestos?"
+        },
+        {
           "answer": "Usa la calculadora una vez por cada parte del viaje, solo con quienes estuvieron, y luego suma lo que debe cada persona.",
           "question": "¿Y si alguien solo estuvo en una parte del viaje?"
         },
@@ -280,7 +296,7 @@
       },
       "lead": "Anota lo que pagó cada persona en un viaje, una cena o una casa compartida, y mira quién le paga a quién para quedar a mano.",
       "meta": {
-        "description": "Anota lo que pagó cada persona en un viaje, una cena o una casa compartida, y mira quién le paga a quién para quedar a mano.",
+        "description": "Anota lo que pagó cada persona en un viaje, una cena o una casa compartida y mira quién le paga a quién. Además: dividir según ingresos, en pareja o con propina.",
         "title": "Calculadora para dividir gastos: quién le debe a quién"
       },
       "method": [
