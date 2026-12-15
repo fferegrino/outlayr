@@ -2,7 +2,6 @@ import ArrowDownLeft01Icon from "@hugeicons/core-free-icons/ArrowDownLeft01Icon"
 import Calendar01Icon from "@hugeicons/core-free-icons/Calendar01Icon";
 import PiggyBankIcon from "@hugeicons/core-free-icons/PiggyBankIcon";
 import Wallet01Icon from "@hugeicons/core-free-icons/Wallet01Icon";
-import { useEventListener } from "@outlayr/shared/lifecycle";
 import { AreaChart } from "panelui-web/area-chart";
 import { useContext, useState } from "react";
 import { useIntlayer } from "react-intlayer";
@@ -134,40 +133,6 @@ function useMeasures(model: OverviewModel, ledger: Ledger): Measure[] {
 
 const clamp = (value: number, low: number, high: number) => Math.min(Math.max(value, low), high);
 
-function useFindingKeys(active: boolean, onClose: () => void, onStep: (by: 1 | -1) => void) {
-    useEventListener(
-        (listener) => {
-            document.addEventListener("keydown", listener);
-            return () => document.removeEventListener("keydown", listener);
-        },
-        (event: KeyboardEvent) => {
-            if (
-                !active ||
-                event.defaultPrevented ||
-                event.isComposing ||
-                event.metaKey ||
-                event.ctrlKey ||
-                event.altKey
-            ) {
-                return;
-            }
-            if (
-                event.target instanceof Element &&
-                event.target.closest("input, textarea, select, [contenteditable=true]")
-            ) {
-                return;
-            }
-            if (event.key === "Escape") {
-                event.preventDefault();
-                onClose();
-            } else if (event.key === "j" || event.key === "k") {
-                event.preventDefault();
-                onStep(event.key === "j" ? 1 : -1);
-            }
-        }
-    );
-}
-
 function SpendingPace({ pace }: Pick<OverviewModel, "pace">) {
     const { ledger } = useDashboard();
     const fmt = useInsightsFormat(ledger);
@@ -253,7 +218,6 @@ function Overview({ finding, setFinding }: OverviewProps) {
         setStepDir(by === 1 ? "next" : "prev");
         setFinding?.(next.id);
     };
-    useFindingKeys(selected !== null, close, step);
     return (
         <div className="flex min-w-0 items-start gap-4">
             <div className="@container flex min-w-0 flex-1 flex-col">
