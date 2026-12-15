@@ -1310,3 +1310,235 @@ describe("auth deletion", () => {
         ).resolves.not.toHaveProperty("tokenIdentifier");
     });
 });
+
+describe("finishing a deletion its phone abandoned", () => {
+    const HOUR = 60 * 60 * 1000;
+
+    afterEach(() => {
+        vi.useRealTimers();
+        vi.unstubAllEnvs();
+        vi.unstubAllGlobals();
+    });
+
+    async function jobFor(t: TestConvex<typeof schema>, resumeSecret: string) {
+        const secretHash = await runEdge(sha256Hex(resumeSecret));
+        return await t.run(async (ctx) => {
+            const row = await ctx.db
+                .query("accountDeletionJobs")
+                .withIndex("by_secretHash", (q) => q.eq("secretHash", secretHash))
+                .unique();
+            if (!row) {
+                throw new Error("job not found");
+            }
+            return row;
+        });
+    }
+
+    async function expireBy(t: TestConvex<typeof schema>, resumeSecret: string, ago: number) {
+        const { _id } = await jobFor(t, resumeSecret);
+        await t.run((ctx) => ctx.db.patch(_id, { expiresAt: Date.now() - ago }));
+    }
+
+    async function signIn(t: TestConvex<typeof schema>, userId: string) {
+        const now = Date.now();
+        await t.run((ctx) =>
+            ctx.runMutation(components.betterAuth.adapter.create, {
+                input: {
+                    data: { createdAt: now, expiresAt: UNEXPIRED, token: "kept-session", updatedAt: now, userId },
+                    model: "session",
+                },
+            })
+        );
+    }
+
+    async function runFinisher(t: TestConvex<typeof schema>) {
+        await t.mutation(internal.accountDeletion.finishAbandoned, {});
+        await t.finishAllScheduledFunctions(vi.runAllTimers);
+        // The cron's own cadence.
+        vi.advanceTimersByTime(HOUR);
+    }
+
+    const postHogErasures = (fetchMock: ReturnType<typeof stubUpstream>) =>
+        fetchMock.mock.calls.filter(([input]) => String(input).includes("/persons/bulk_delete/")).length;
+
+    it.each([
+        ["billingErased", 0],
+        ["authDeleting", 1],
+    ])("finishes a job left at %s, with its sessions, and erases PostHog once more", async (phase, advances) => {
+        vi.useFakeTimers();
+        const fetchMock = stubUpstream(200);
+        const { owner, resumeSecret, t } = await purgedJob();
+        await t.action(api.accountDeletion.eraseBilling, { resumeSecret });
+        for (let n = 0; n < advances; n += 1) {
+            await t.mutation(api.accountDeletion.advance, { resumeSecret });
+        }
+        await expect(jobFor(t, resumeSecret)).resolves.toMatchObject({ phase });
+        await signIn(t, owner.userId);
+        await linkAppleAccount(t, owner.userId);
+        await expireBy(t, resumeSecret, 49 * HOUR);
+        await t.finishAllScheduledFunctions(vi.runAllTimers);
+        const erasedBefore = postHogErasures(fetchMock);
+
+        await runFinisher(t);
+
+        await expect(jobFor(t, resumeSecret)).resolves.toMatchObject({ phase: "complete", userId: null });
+        await expect(authRows(t, "user", owner.userId)).resolves.toHaveLength(0);
+        await expect(authRows(t, "session", owner.userId)).resolves.toHaveLength(0);
+        await expect(authRows(t, "account", owner.userId)).resolves.toHaveLength(0);
+        expect(postHogErasures(fetchMock)).toBeGreaterThan(erasedBefore);
+    });
+
+    it("never advances a prepared job, however old, since its owner never confirmed", async () => {
+        vi.useFakeTimers();
+        const { resume, t, userId } = await preparedAccount();
+        await expireBy(t, resume.resumeSecret, 30 * 24 * HOUR);
+
+        await runFinisher(t);
+
+        await expect(jobFor(t, resume.resumeSecret)).resolves.toMatchObject({ phase: "prepared", userId });
+        await expect(authRows(t, "user", userId)).resolves.toHaveLength(1);
+    });
+
+    it("leaves a job inside the grace window to the phone that may still be stepping through it", async () => {
+        vi.useFakeTimers();
+        stubUpstream(200);
+        const { owner, resumeSecret, t } = await purgedJob();
+        await t.action(api.accountDeletion.eraseBilling, { resumeSecret });
+        await expireBy(t, resumeSecret, 23 * HOUR);
+
+        await runFinisher(t);
+
+        const { _id: jobId } = await jobFor(t, resumeSecret);
+        await t.action(internal.accountDeletion.finishJob, { jobId });
+
+        await expect(jobFor(t, resumeSecret)).resolves.toMatchObject({ phase: "billingErased" });
+        await expect(authRows(t, "user", owner.userId)).resolves.toHaveLength(1);
+    });
+
+    it("leaves a job to the run that already started on it", async () => {
+        vi.useFakeTimers();
+        stubUpstream(200);
+        const { owner, resumeSecret, t } = await purgedJob();
+        await t.action(api.accountDeletion.eraseBilling, { resumeSecret });
+        await expireBy(t, resumeSecret, 49 * HOUR);
+        const { _id: jobId } = await jobFor(t, resumeSecret);
+        await t.run((ctx) => ctx.db.patch(jobId, { finishStartedAt: Date.now() }));
+
+        await t.action(internal.accountDeletion.finishJob, { jobId });
+
+        await expect(jobFor(t, resumeSecret)).resolves.toMatchObject({ phase: "billingErased" });
+        await expect(authRows(t, "user", owner.userId)).resolves.toHaveLength(1);
+    });
+
+    it("alerts once, without the user's id, for a job that still can't finish, retrying a send that failed", async () => {
+        vi.useFakeTimers();
+        vi.stubEnv("POSTHOG_PROJECT_TOKEN", "phc_test");
+        let captures = 0;
+        const fetchMock = vi.fn(async (input: URL, _init?: RequestInit) => {
+            if (!String(input).includes("/i/v0/e/")) {
+                return Response.json({}, { status: 500 });
+            }
+            captures += 1;
+            return Response.json({}, { status: captures === 1 ? 503 : 200 });
+        });
+        vi.stubGlobal("fetch", fetchMock);
+        const { resumeSecret, t } = await purgedJob();
+        await expireBy(t, resumeSecret, 49 * HOUR);
+
+        await runFinisher(t);
+        await runFinisher(t);
+        await runFinisher(t);
+
+        const alerts = fetchMock.mock.calls
+            .filter(([input]) => String(input).includes("/i/v0/e/"))
+            .map(([, init]) => JSON.parse(String(init?.body)))
+            .filter(({ event }) => event === "account_deletion_stuck")
+            .map(({ distinct_id, properties }) => ({ distinct_id, properties }));
+        const alert = {
+            distinct_id: "outlayr-backend",
+            properties: { $process_person_profile: false, phase: "purged", provider: "appleServerRevoked" },
+        };
+        // The first send answered 503, so the next run sends it again; once delivered, no more.
+        expect(alerts).toStrictEqual([alert, alert]);
+        await expect(jobFor(t, resumeSecret)).resolves.toMatchObject({ phase: "purged" });
+    });
+
+    /** Holds every PostHog erasure until released, counting how many are in flight at once. */
+    function gatePostHogErasures() {
+        let release = () => {};
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let reached = () => {};
+        const hit = new Promise<void>((resolve) => {
+            reached = resolve;
+        });
+        const counts = { erasures: 0, inFlight: 0, mostInFlight: 0 };
+        vi.stubGlobal("fetch", async (input: URL) => {
+            if (String(input).includes("/persons/bulk_delete/")) {
+                counts.erasures += 1;
+                counts.inFlight += 1;
+                counts.mostInFlight = Math.max(counts.mostInFlight, counts.inFlight);
+                reached();
+                await gate;
+                counts.inFlight -= 1;
+            }
+            return Response.json({ deletion_errors: [] });
+        });
+        return { counts, hit, release };
+    }
+
+    it("lets only one of the phone and the finisher erase billing when both reach it", async () => {
+        vi.useFakeTimers();
+        const { counts, hit, release } = gatePostHogErasures();
+        const { resumeSecret, t } = await purgedJob();
+        await expireBy(t, resumeSecret, 49 * HOUR);
+        const { _id: jobId } = await jobFor(t, resumeSecret);
+
+        const phone = t.action(api.accountDeletion.eraseBilling, { resumeSecret });
+        await hit;
+        const timers = vi.getTimerCount();
+        const finisher = t.action(internal.accountDeletion.finishJob, { jobId });
+        // Its only new timer is the wait on the phone's claim.
+        await vi.waitFor(() => expect(vi.getTimerCount()).toBeGreaterThan(timers));
+        release();
+        await expect(phone).resolves.toMatchObject({ phase: "billingErased" });
+        vi.advanceTimersByTime(2000);
+        await finisher;
+
+        await expect(jobFor(t, resumeSecret)).resolves.toMatchObject({ phase: "complete" });
+        expect(counts.erasures).toBe(1);
+    });
+
+    it("never erases one account's billing from two of its jobs at once", async () => {
+        vi.useFakeTimers();
+        const { counts, hit, release } = gatePostHogErasures();
+        const t = convexTest(schema, modules);
+        mcpTest.register(t);
+        rateLimiterTest.register(t);
+        revenuecatTest.register(t);
+        const owner = await seedAuthUser(t);
+        const client = authenticatedAs(t, owner);
+        // Two phones that each prepared before either confirmed hold separate jobs.
+        const first = await client.mutation(api.accountDeletion.prepare, {});
+        const second = await client.mutation(api.accountDeletion.prepare, {});
+        for (const { resumeSecret } of [first, second]) {
+            await t.mutation(api.accountDeletion.recordAppleRevocation, { resumeSecret });
+            await expect(t.mutation(api.accountDeletion.advance, { resumeSecret })).resolves.toMatchObject({
+                phase: "purged",
+            });
+        }
+
+        const firstRun = t.action(api.accountDeletion.eraseBilling, { resumeSecret: first.resumeSecret });
+        await hit;
+        const timers = vi.getTimerCount();
+        const secondRun = t.action(api.accountDeletion.eraseBilling, { resumeSecret: second.resumeSecret });
+        await vi.waitFor(() => expect(vi.getTimerCount()).toBeGreaterThan(timers));
+        release();
+        await expect(firstRun).resolves.toMatchObject({ phase: "billingErased" });
+        vi.advanceTimersByTime(2000);
+        await expect(secondRun).resolves.toMatchObject({ phase: "billingErased" });
+
+        expect(counts.mostInFlight).toBe(1);
+    });
+});

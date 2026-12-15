@@ -1,3 +1,4 @@
+import * as Console from "effect/Console";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
@@ -10,6 +11,7 @@ import * as Schema from "effect/Schema";
 
 import { postHogCaptureConfig, postHogEraseConfig, postHogProjectUrl } from "./config";
 import type { PostHogConfig } from "./config";
+import { outboundHttp } from "./http";
 
 const POSTHOG_TIMEOUT = Duration.seconds(10);
 
@@ -28,6 +30,29 @@ export const capturePostHogEvent = Effect.fn("PostHog.capture")(function* captur
     );
     return Option.some(yield* HttpClient.execute(request).pipe(Effect.timeout(timeout)));
 });
+
+export type BackendAlertProperties = Readonly<Record<string, boolean | number | string>>;
+
+/** Production keeps no Convex log history, so a PostHog alert on this event is the only signal anyone sees. */
+export const captureBackendAlert = (event: string, properties: BackendAlertProperties) =>
+    capturePostHogEvent(
+        { distinct_id: BACKEND_DISTINCT_ID, event, properties: { $process_person_profile: false, ...properties } },
+        POSTHOG_TIMEOUT
+    ).pipe(
+        Effect.flatMap(
+            Option.match({
+                onNone: () => Console.error(`[posthog] ${event} not sent: no capture token`).pipe(Effect.as(false)),
+                onSome: (response) =>
+                    response.status >= 200 && response.status < 300
+                        ? Effect.succeed(true)
+                        : Console.error(`[posthog] ${event} failed with HTTP ${response.status}`).pipe(
+                              Effect.as(false)
+                          ),
+            })
+        ),
+        Effect.catchCause((cause) => Console.error(`[posthog] ${event} failed`, cause).pipe(Effect.as(false))),
+        Effect.provide(outboundHttp)
+    );
 
 export class PostHogError extends Schema.TaggedError<PostHogError>()("PostHogError", {
     cause: Schema.optional(Schema.Defect()),
