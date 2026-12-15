@@ -1,5 +1,6 @@
 import type { ExpenseContribution } from "@outlayr/money/budget-spent";
 import { BUDGET_TYPE } from "@outlayr/money/budget-window";
+import { DEVICE_ZONE, zonedCalendar } from "@outlayr/money/zoned-calendar";
 import { useState } from "react";
 import { View } from "react-native";
 import type { LayoutChangeEvent } from "react-native";
@@ -12,7 +13,10 @@ import type { MeasureStripCell } from "@/components/import-sheet/measure-strip";
 import { MonoLabel } from "@/components/mono-label";
 import { Text } from "@/components/text";
 import { useDisplaySettings } from "@/contexts/display-settings-context";
+import { useDatabase } from "@/contexts/local-data-context";
 import type { MainBudgetView } from "@/data/budgets";
+import { useLedgerZone } from "@/data/ledger-zone";
+import { budgetDay } from "@/domain/budget-burndown";
 import type { Burndown } from "@/domain/budget-burndown";
 import { budgetPeriodPhrase, budgetTimeLeftLabel, leftPerDay } from "@/domain/budget-math";
 import { burndownVerdict } from "@/domain/budget-verdict";
@@ -41,12 +45,8 @@ const SERIF = "InstrumentSerif_400Regular";
 
 const CHART_HEIGHT = 168;
 
-function formatDayMonth(date: Date, language: Language): string {
-    return `${date.getDate()} ${monthAbbrev(date, language)}`;
-}
-
-function dayDate(start: Date, day: number): Date {
-    return new Date(start.getFullYear(), start.getMonth(), start.getDate() + day - 1);
+function formatDayMonth(date: Date, language: Language, zone = DEVICE_ZONE): string {
+    return `${zonedCalendar(zone).parts(date.getTime()).date} ${monthAbbrev(date, language, zone)}`;
 }
 
 export function BudgetBurndownHero({
@@ -73,7 +73,9 @@ export function BudgetBurndownHero({
     const scrubbed = scrubDay == null ? null : (burndown?.points[scrubDay - 1] ?? null);
     const balance = scrubbed ? scrubbed.balance : budget.leftover;
     const over = balance < 0;
-    const scrubLabel = scrubbed ? formatDayMonth(dayDate(budget.window.start, scrubbed.day), language) : null;
+    const scrubLabel = scrubbed
+        ? formatDayMonth(budgetDay(budget.window, scrubbed.day), language, budget.window.zone)
+        : null;
 
     const balanceLabel = formatAmount(Math.abs(balance), currency, showCents, language);
     const perDay = budget.leftover < 0 ? null : leftPerDay(budget.leftover, budget.window, now);
@@ -204,7 +206,8 @@ export function HeroVerdict({
 }) {
     const t = useTranslation();
     const { language } = useLanguage();
-    const sentence = burndown ? burndownVerdict(burndown, currency, language, t) : null;
+    const zone = useLedgerZone(useDatabase());
+    const sentence = burndown ? burndownVerdict(burndown, currency, language, t, zone) : null;
     if (!sentence) {
         return null;
     }
