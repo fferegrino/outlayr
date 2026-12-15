@@ -12,10 +12,11 @@ import { ensureOutboxTriggers } from "@/db/outbox-triggers";
 import { appMeta } from "@/db/schema";
 
 export const testDatabase = (sqlite: BetterSqlite3.Database): Database =>
+    // SAFETY: both drivers build the same synchronous query builder; suites reach `$client` through `sqlite`.
+    // oxlint-disable-next-line anti-slop/no-chained-type-assertions -- the drivers type $client and run() apart.
     drizzle({ client: sqlite }) as unknown as Database;
 
-export const testSpendDb = (sqlite: BetterSqlite3.Database): SpendDb =>
-    drizzle({ client: sqlite }) as unknown as SpendDb;
+export const testSpendDb = (sqlite: BetterSqlite3.Database): SpendDb => drizzle({ client: sqlite });
 
 // SAFETY: an empty object has none of Database's members, and these suites touch none of them.
 export const unusedDatabase = (): Database => ({}) as Database;
@@ -74,6 +75,13 @@ export function migratedSqlite({ foreignKeys = true } = {}): BetterSqlite3.Datab
 
 export const migratedDatabase = (options?: { foreignKeys?: boolean }): Database =>
     testDatabase(migratedSqlite(options));
+
+export const migratedStore = (options?: {
+    foreignKeys?: boolean;
+}): { db: Database; sqlite: BetterSqlite3.Database } => {
+    const sqlite = migratedSqlite(options);
+    return { db: testDatabase(sqlite), sqlite };
+};
 
 export function storeMetaText(db: Database, key: string, value: string): void {
     db.insert(appMeta).values({ key, value }).onConflictDoUpdate({ set: { value }, target: appMeta.key }).run();

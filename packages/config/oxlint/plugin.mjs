@@ -385,6 +385,109 @@ const noTestTimeoutOrRetry = {
     },
 };
 
+// The `*With` runners are left out: built from `yield* Effect.context()`, they keep the caller's services.
+const EFFECT_RUNNERS = new Set(["runCallback", "runFork", "runPromise", "runPromiseExit", "runSync", "runSyncExit"]);
+const EFFECT_FNS = new Set(["fn", "fnUntraced"]);
+const EFFECT_GEN = new Set(["gen"]);
+
+const isEffectMember = (node, names) =>
+    node?.type === "MemberExpression" &&
+    isIdentifier(node.object, "Effect") &&
+    node.property.type === "Identifier" &&
+    names.has(node.property.name);
+
+const isEffectBody = (node) => {
+    if (!isFunction(node) || node.parent?.type !== "CallExpression") {
+        return false;
+    }
+    const { callee } = node.parent;
+    // Effect.fn takes a plain function too; Effect.gen only a generator.
+    return (
+        isEffectMember(callee.type === "CallExpression" ? callee.callee : callee, EFFECT_FNS) ||
+        (node.generator && isEffectMember(callee, EFFECT_GEN))
+    );
+};
+
+const noEffectRunInEffect = {
+    create(context) {
+        return {
+            CallExpression(node) {
+                if (!isEffectMember(node.callee, EFFECT_RUNNERS)) {
+                    return;
+                }
+                for (let ancestor = node.parent; ancestor; ancestor = ancestor.parent) {
+                    if (isEffectBody(ancestor)) {
+                        context.report({ data: { runner: node.callee.property.name }, messageId: "nested", node });
+                        return;
+                    }
+                }
+            },
+        };
+    },
+    meta: {
+        docs: { description: "Run an effect only at an edge, never inside an Effect.gen or Effect.fn body." },
+        messages: {
+            nested: "Effect.{{runner}} inside an Effect.gen/Effect.fn body starts a second runtime that drops this effect's services, interruption and typed errors. `yield*` the effect; a callback API gets a runner built once with `Effect.runPromiseWith(yield* Effect.context())`.",
+        },
+        type: "problem",
+    },
+};
+
+const QUOTED = /^["']/u;
+const isStringLiteral = (node) => node?.type === "Literal" && QUOTED.test(node.raw);
+const memberKey = (values) => [...new Set(values)].sort().join("\u0000");
+
+const noParallelLiteralUnion = {
+    create(context) {
+        const schemas = new Map();
+        const unions = [];
+        return {
+            CallExpression(node) {
+                const [argument] = node.arguments;
+                const members = argument?.type === "TSAsExpression" ? argument.expression : argument;
+                if (
+                    node.callee.type === "MemberExpression" &&
+                    isIdentifier(node.callee.object, "Schema") &&
+                    isIdentifier(node.callee.property, "Literals") &&
+                    members?.type === "ArrayExpression" &&
+                    members.elements.length > 1 &&
+                    members.elements.every(isStringLiteral)
+                ) {
+                    schemas.set(
+                        memberKey(members.elements.map(({ value }) => value)),
+                        context.sourceCode.getText(node)
+                    );
+                }
+            },
+            "Program:exit"() {
+                for (const { node, values } of unions) {
+                    const schema = schemas.get(memberKey(values));
+                    if (schema !== undefined) {
+                        context.report({ data: { name: node.id.name, schema }, messageId: "parallel", node });
+                    }
+                }
+            },
+            TSTypeAliasDeclaration(node) {
+                const union = node.typeAnnotation;
+                if (
+                    union.type === "TSUnionType" &&
+                    union.types.every((type) => type.type === "TSLiteralType" && isStringLiteral(type.literal))
+                ) {
+                    unions.push({ node, values: union.types.map(({ literal }) => literal.value) });
+                }
+            },
+        };
+    },
+    meta: {
+        docs: { description: "Derive a literal union from the Schema.Literals in the same file." },
+        messages: {
+            parallel:
+                "`{{name}}` repeats the members of `{{schema}}`, so the two can drift apart. Derive it with `typeof X.Type` from that schema.",
+        },
+        type: "problem",
+    },
+};
+
 const MAX_COMMENT_LINES = 3;
 const MAX_COMMENT_WIDTH = 120;
 const DIRECTIVE = /^\s*(?:(?:oxlint|eslint)-|@ts-|prettier-ignore|#(?:end)?region|@jsx|@refresh|global\s)/u;
@@ -804,6 +907,7 @@ export default {
         "editor-cta-busy": editorCtaBusy,
         "locked-rules": lockedRules,
         "no-drizzle-transaction": noDrizzleTransaction,
+        "no-effect-run-in-effect": noEffectRunInEffect,
         "no-em-dash-copy": noEmDashCopy,
         "no-hermes-unsupported-apis": noHermesUnsupportedApis,
         "no-hookless-use-function": noHooklessUseFunction,
@@ -811,6 +915,7 @@ export default {
         "no-low-value-comments": noLowValueComments,
         "no-manual-memo": noManualMemo,
         "no-misread-copy": noMisreadCopy,
+        "no-parallel-literal-union": noParallelLiteralUnion,
         "no-polling-loop-in-tests": noPollingLoopInTests,
         "no-raw-timers": noRawTimers,
         "no-react-effects": noReactEffects,
