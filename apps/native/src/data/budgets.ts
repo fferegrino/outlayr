@@ -3,13 +3,7 @@ import { categoryBudgetFigures, overallBudgetFigures } from "@outlayr/money/budg
 import { carryWindows } from "@outlayr/money/budget-rollover";
 import { contributionsOf } from "@outlayr/money/budget-spent";
 import type { ExpenseContribution } from "@outlayr/money/budget-spent";
-import {
-    advanceBudgetWindow,
-    healSkippedMidnightStart,
-    periodsBackTo,
-    shiftWindow,
-    windowEndMs,
-} from "@outlayr/money/budget-window";
+import { advanceBudgetWindow, periodsBackTo, shiftWindow, windowEndMs } from "@outlayr/money/budget-window";
 import type { BudgetWindow } from "@outlayr/money/budget-window";
 import { utcDateString } from "@outlayr/money/dates";
 import { allocationsFor } from "@outlayr/money/split";
@@ -19,6 +13,7 @@ import type { DatedValuable, RateTable } from "@outlayr/money/valuation";
 import type { LedgerZone } from "@outlayr/money/zoned-calendar";
 import { DEVICE_ZONE } from "@outlayr/money/zoned-calendar";
 import { and, asc, desc, eq, getTableColumns, gte, inArray, isNull, lte, or } from "drizzle-orm";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Atom from "effect/reactivity/Atom";
 import { getCalendars } from "expo-localization";
@@ -35,7 +30,7 @@ import { appRuntime } from "@/lib/runtime";
 
 import { useMeta } from "./app-meta";
 import { expenseContributionQuery } from "./budget-spent";
-import { budgetsRepo } from "./budgets-core";
+import { budgetsRepo, nextBudgetStart } from "./budgets-core";
 import { useCategoryMeta } from "./categories";
 import { useLiveQuery } from "./live-query";
 import { useParts } from "./splits";
@@ -53,22 +48,23 @@ export type Budget = typeof budgets.$inferSelect;
 interface StartAdvance {
     readonly id: string;
     readonly kind: "budget" | "main";
-    readonly startMs: number;
 }
 
 const startAdvancesAtom = Atom.family((db: Database) =>
     Atom.family((advances: readonly StartAdvance[]) =>
         appRuntime
             .atom(
-                Effect.all(
-                    advances.map(({ id, kind, startMs }) =>
-                        kind === "main"
-                            ? budgetsRepo.advanceMainStart(db, id, new Date(startMs))
-                            : budgetsRepo.advanceBudgetStart(db, id, new Date(startMs))
+                // Keyed without the clock, so a pending advance runs once rather than on every tick.
+                DateTime.nowAsDate.pipe(
+                    Effect.flatMap((now) =>
+                        Effect.all(
+                            advances.map(({ id, kind }) =>
+                                budgetsRepo.advanceStart(db, kind, id, now, getCalendars()[0]?.timeZone)
+                            ),
+                            { concurrency: "unbounded", discard: true }
+                        )
                     ),
-                    { concurrency: "unbounded", discard: true }
-                ).pipe(
-                    Effect.catchTags({ BudgetsError: (error) => Effect.logWarning(error.message, error.cause) }),
+                    Effect.catch((error) => Effect.logWarning(error.message, error)),
                     Effect.uninterruptible
                 )
             )
@@ -85,15 +81,8 @@ function pendingAdvances(
 ): StartAdvance[] {
     const advances: StartAdvance[] = [];
     for (const row of rows) {
-        if (!row.startDate) {
-            continue;
-        }
-        const anchor = healDrift
-            ? healSkippedMidnightStart(row.startDate, row.type, row.dateCreated, zone)
-            : row.startDate;
-        const { start } = advanceBudgetWindow(anchor, row.type, now, zone);
-        if (start.getTime() !== row.startDate.getTime()) {
-            advances.push({ id: row.id, kind, startMs: start.getTime() });
+        if (nextBudgetStart(row, now, healDrift, zone)) {
+            advances.push({ id: row.id, kind });
         }
     }
     return advances;
