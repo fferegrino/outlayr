@@ -126,16 +126,30 @@ export function matchedKey(target: CategoryTarget, income: boolean): string | nu
     return target.kind === "existing" ? `existing:${target.categoryId}` : null;
 }
 
-function plannedLabels(choices: ImportChoices, ledger: OutlayrLedgerState, income: boolean, own: string): Set<string> {
+// Names only clash within one side, so presets the other side plans never block a rename here.
+function plannedLabels(
+    analysis: ImportAnalysis,
+    choices: ImportChoices,
+    ledger: OutlayrLedgerState,
+    income: boolean,
+    own: string
+): Set<string> {
     const labels = ledger.categories
         .filter((category) => category.income === income && `existing:${category.id}` !== own)
         .map((category) => category.name);
-    for (const target of Object.values(choices.categories)) {
+    for (const view of analysis.categories) {
+        const target = choices.categories[view.uid];
+        if (view.income !== income || target == null) {
+            continue;
+        }
         if (target.kind === "preset" && presetKey(target.presetName, income) !== own) {
             labels.push(ledger.presetLabel(target.presetName));
         }
-        if (target.kind === "sub" && "presetName" in target.parent) {
-            labels.push(ledger.presetLabel(target.parent.presetName));
+        if (target.kind === "sub") {
+            const parent = "mmUid" in target.parent ? choices.categories[target.parent.mmUid] : target.parent;
+            if (parent != null && "presetName" in parent) {
+                labels.push(ledger.presetLabel(parent.presetName));
+            }
         }
     }
     return new Set(labels.map(capitalizeCategoryName));
@@ -185,7 +199,7 @@ export function keptCategoryNames(
                 choices.categories[other.uid]?.kind !== "skip" &&
                 capitalizeCategoryName(other.title) === name
         );
-        if (others.length === 0 && !plannedLabels(choices, ledger, view.income, key).has(name)) {
+        if (others.length === 0 && !plannedLabels(analysis, choices, ledger, view.income, key).has(name)) {
             kept.set(key, name);
         }
     }
