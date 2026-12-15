@@ -1,241 +1,197 @@
-import { useId, useState } from "react";
+import Add01Icon from "@hugeicons/core-free-icons/Add01Icon";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { lazy, Suspense, useId } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { useIntlayer } from "react-intlayer";
 
+import { useAccountFlows } from "@/components/dashboard/accounts/flows";
 import { useDashboard } from "@/components/dashboard/shell/dashboard";
-import { useNumberLocale } from "@/lib/exchange-locale";
+import { Button } from "@/components/ui/button";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { periodOf } from "@/lib/dashboard-series-period";
 import { useDisplayFormat } from "@/lib/ledger-settings";
-import { moneyFormatter } from "@/lib/money-format";
-import { stretch } from "@/lib/svg-stretch";
 
-import { useDateFormat, useMonthYear, useWholeMoney } from "./format";
-import type { PacePoint } from "./pace";
+import { EveryDayTrigger } from "./every-day-trigger";
+import { useCategoryName, useDateFormat, usePaceNames } from "./format";
+import { paceCallouts, spendingPace } from "./pace";
+import type { PaceCallout, PacePoint } from "./pace";
+import type { AnnotationCallout, EndAnnotation, PacePlot as Plot } from "./pace-plot";
 
-const GRID = [4, 3, 2, 1, 0];
-const INTERVALS = 4;
-const PERCENT = 100;
-const WIDTH = 1000;
-const TICK_COUNT = 7;
-const COMPACT_TICKS = 3;
+const MAX_TICKS = 5;
 
-function axisStep(maximum: number) {
-    const target = maximum / INTERVALS;
-    const power = 10 ** Math.floor(Math.log10(target || 1));
-    return ([1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find((step) => step * power >= target) ?? 10) * power;
-}
+// A failed chunk drops only the plot; the chunk-reload guard still reloads after a stale deploy.
+const noPlot: (props: ComponentProps<typeof Plot>) => null = () => null;
+const PacePlot = lazy(async () => ({
+    default: await import("./pace-plot").then((module) => module.PacePlot).catch(() => noPlot),
+}));
 
-const xAt = (index: number, last: number) => (last ? index / last : 0.5);
-const yAt = (amount: number, ceiling: number) => PERCENT * (1 - amount / ceiling);
-
-interface PlotProps {
-    ceiling: number;
-    compare: boolean;
-    points: readonly PacePoint[];
-}
-
-function Lines({ ceiling, compare, points }: PlotProps) {
-    const gradient = useId();
-    const line = (key: "spent" | "previous") =>
-        points
-            .map(
-                (point, index) =>
-                    `${index ? "L" : "M"}${(xAt(index, points.length - 1) * WIDTH).toFixed(1)} ${yAt(point[key], ceiling).toFixed(2)}`
-            )
-            .join(" ");
-    const current = line("spent");
-    return (
-        <svg
-            aria-hidden
-            className="app-chart-in absolute inset-0 size-full overflow-visible"
-            color="var(--color-app-trace)"
-            preserveAspectRatio="none"
-            ref={stretch}
-            viewBox={`0 0 ${WIDTH} ${PERCENT}`}
-        >
-            <defs>
-                <linearGradient id={gradient} x1="0" x2="0" y1="0" y2="1">
-                    <stop stopColor="currentColor" stopOpacity={0.16} />
-                    <stop offset="100%" stopColor="currentColor" stopOpacity={0.007} />
-                </linearGradient>
-            </defs>
-            {points.length > 1 ? <path d={`${current} L${WIDTH} 100 L0 100 Z`} fill={`url(#${gradient})`} /> : null}
-            {compare ? (
-                <path
-                    d={line("previous")}
-                    fill="none"
-                    stroke="var(--color-app-ghost)"
-                    strokeDasharray="5 4"
-                    strokeWidth={1.8}
-                    vectorEffect="non-scaling-stroke"
-                />
-            ) : null}
-            <path
-                d={current}
-                fill="none"
-                stroke="currentColor"
-                strokeLinejoin="round"
-                strokeWidth={2.5}
-                vectorEffect="non-scaling-stroke"
-            />
-        </svg>
-    );
-}
-
-function Dates({ points }: { points: readonly PacePoint[] }) {
-    const date = useDateFormat();
-    const monthYear = useMonthYear();
-    const longRange = (points.at(-1)?.number ?? 0) > 366;
-    const ticks = (max: number) => {
-        const count = Math.min(max, points.length);
-        return Array.from({ length: count }, (_, i) => {
-            const index = Math.round(xAt(i, count - 1) * (points.length - 1));
-            const point = points[index];
-            if (!point) {
-                return null;
-            }
-            const x = xAt(index, points.length - 1) * PERCENT;
-            const shift = i === 0 || i === count - 1 ? x : PERCENT / 2;
-            return (
-                <span
-                    className="absolute whitespace-nowrap"
-                    key={point.day}
-                    style={{ left: `${x}%`, transform: `translateX(-${shift}%)` }}
-                >
-                    {longRange ? monthYear(point.day) : date.day(point.day)}
-                </span>
-            );
-        });
-    };
-    return (
-        <div aria-hidden className="dash-figure text-app-caption text-app-muted absolute inset-x-0 top-full mt-3">
-            <div className="@xl:hidden">{ticks(COMPACT_TICKS)}</div>
-            <div className="hidden @xl:block">{ticks(longRange ? 5 : TICK_COUNT)}</div>
-        </div>
-    );
-}
-
-function Cursor({ ceiling, compare, points }: PlotProps) {
-    const { ledger } = useDashboard();
-    const { money } = useDisplayFormat();
-    const date = useDateFormat();
-    const copy = useIntlayer("dashboard-home").pace;
-    const [position, setPosition] = useState<number | null>(null);
-    const last = points.length - 1;
-    const index = Math.min(position ?? last, last);
-    const point = points[index];
-    if (!point) {
-        return null;
+function tickIndexes(length: number) {
+    if (length <= 0) {
+        return [];
     }
-    const x = xAt(index, last) * PERCENT;
-    const rows = [
-        { color: "bg-app-trace", day: point.day, amount: point.spent },
-        ...(compare ? [{ color: "bg-app-ghost", day: point.priorDay, amount: point.previous }] : []),
-    ].map((row) => ({ ...row, label: date.full(row.day), value: money(row.amount, ledger.currency) }));
-    return (
-        <>
-            <input
-                aria-label={copy.title.value}
-                aria-valuetext={rows.map((row) => `${row.label} ${row.value}`).join(", ")}
-                className="absolute inset-0 size-full cursor-crosshair touch-pan-y opacity-0"
-                dir="ltr"
-                min={0}
-                max={last}
-                type="range"
-                value={index}
-                onChange={(event) => setPosition(event.currentTarget.valueAsNumber)}
-                onFocus={() => setPosition((current) => current ?? last)}
-                onBlur={() => setPosition(null)}
-                onKeyDown={(event) => {
-                    if (event.key === "Escape") {
-                        setPosition(null);
-                    }
-                }}
-                onPointerMove={(event) => {
-                    const box = event.currentTarget.getBoundingClientRect();
-                    const fraction = (event.clientX - box.left) / box.width;
-                    setPosition(Math.round(Math.max(0, Math.min(1, fraction)) * last));
-                }}
-                onPointerLeave={(event) => {
-                    if (event.pointerType === "mouse") {
-                        setPosition(null);
-                    }
-                }}
-            />
-            <div aria-hidden className="pointer-events-none absolute inset-y-0" style={{ left: `${x}%` }}>
-                {position === null ? null : <div className="border-app-ghost h-full border-l border-dashed" />}
-                {rows.map((row) => (
-                    <span
-                        className={`border-app-group absolute size-3 -translate-1/2 rounded-full border-2 ${row.color}`}
-                        key={row.day}
-                        style={{ top: `${yAt(row.amount, ceiling)}%` }}
-                    />
-                ))}
-            </div>
-            {position === null ? null : (
-                <div
-                    aria-hidden
-                    className="rounded-app-md border-app-rule bg-app-group text-app-caption pointer-events-none absolute z-10 w-max max-w-full border px-3 py-2.5 shadow-(--shadow-app-panel)"
-                    style={{
-                        left: `${x}%`,
-                        transform: `translateX(-${x}%)`,
-                        ...(Math.max(point.spent, point.previous) > ceiling / 2 ? { bottom: 0 } : { top: 0 }),
-                    }}
-                >
-                    <strong className="font-semibold">{copy.day({ day: point.number })}</strong>
-                    {rows.map((row) => (
-                        <div className="mt-1 flex flex-wrap items-center gap-x-2" key={row.day}>
-                            <span className={`size-2 rounded-full ${row.color}`} />
-                            <span className="text-app-muted">{row.label}</span>
-                            <span className="dash-figure ms-auto font-medium">{row.value}</span>
-                        </div>
-                    ))}
-                </div>
-            )}
-        </>
-    );
+    if (length === 1) {
+        return [0];
+    }
+    const count = Math.min(MAX_TICKS, length);
+    return [...new Set(Array.from({ length: count }, (_, index) => Math.round((index * (length - 1)) / (count - 1))))];
 }
 
-export function PaceChart({ compare, points }: Omit<PlotProps, "ceiling">) {
-    const { ledger } = useDashboard();
-    const { whole, compact } = useWholeMoney(ledger.currency);
-    const numberLocale = useNumberLocale();
-    const high = Math.max(...points.map((point) => Math.max(point.previous, point.spent)));
-    const step = axisStep(high);
-    const ceiling = step * INTERVALS;
-    const label = (amount: number) => {
-        if (step < 1 || !Number.isInteger(step)) {
-            return moneyFormatter(numberLocale, {
-                currency: ledger.currency,
-                maximumSignificantDigits: 4,
-                style: "currency",
-            }).format(amount);
-        }
-        const value = whole(amount);
-        return value.length > 9 ? compact(amount) : value;
+function calloutPoint(points: readonly PacePoint[], callout: PaceCallout) {
+    const exact = points.find((point) => point.day === callout.day);
+    if (exact) {
+        return exact;
+    }
+    return points.find((point) => point.day >= callout.day) ?? points.at(-1);
+}
+
+export function PaceChart({ quiet }: { quiet: boolean }) {
+    const { filters, ledger, setFilters } = useDashboard();
+    const { add } = useIntlayer("dashboard");
+    const { empty } = useIntlayer("dashboard-ledger");
+    const copy = useIntlayer("dashboard-home");
+    const names = usePaceNames();
+    const date = useDateFormat();
+    const categoryName = useCategoryName();
+    const { money } = useDisplayFormat();
+    const { open } = useAccountFlows();
+    const summaryId = `pace-summary-${useId().replaceAll(":", "")}`;
+    const points = spendingPace(ledger, filters.range, filters, filters.categories);
+    const callouts = paceCallouts(ledger, filters.range, filters, filters.categories);
+    const end = points.at(-1);
+    const last = end;
+    const lastDay = last?.day ?? filters.range.to;
+    const compare = (end?.previous ?? 0) > 0;
+    const noSpending = quiet || !end?.spent;
+    const filtered = filters.accounts.length > 0 || filters.categories.length > 0;
+    const current = periodOf(filters.currentKey, ledger.firstDayOfMonth);
+    const month = date.month(current.key);
+    const monthTitle = `${month.charAt(0).toLocaleUpperCase()}${month.slice(1)}`;
+
+    let emptyTitle: ReactNode = copy.hero.emptyTitle;
+    let emptyLine: ReactNode = copy.hero.emptyLine;
+    let emptyAction: ReactNode = (
+        <Button onClick={() => open({ kind: "entry" })} type="button" variant="outline">
+            <HugeiconsIcon icon={Add01Icon} strokeWidth={2} />
+            {add.entry}
+        </Button>
+    );
+    if (filtered) {
+        emptyTitle = empty.noResults;
+        emptyLine = empty.noResultsLine;
+        emptyAction = (
+            <Button onClick={() => setFilters({ accounts: [], categories: [] })} type="button" variant="outline">
+                {empty.clearAll}
+            </Button>
+        );
+    } else if (quiet) {
+        emptyTitle = copy.hero.quietTitle;
+        emptyLine = copy.hero.quietLine;
+        emptyAction =
+            filters.range.key === filters.currentKey ? (
+                <Button onClick={() => open({ kind: "entry" })} type="button" variant="outline">
+                    <HugeiconsIcon icon={Add01Icon} strokeWidth={2} />
+                    {add.entry}
+                </Button>
+            ) : (
+                <Button onClick={() => setFilters({ period: null, range: null })} type="button" variant="outline">
+                    {copy.transactions.backTo({ month: monthTitle })}
+                </Button>
+            );
+    }
+
+    if (noSpending) {
+        return (
+            <section className="min-w-0">
+                <div className="flex items-center justify-between gap-3 @4xl:hidden">
+                    <h2 className="text-app-compact font-semibold">{copy.pace.title}</h2>
+                    <EveryDayTrigger />
+                </div>
+                <Empty className="py-10 @4xl:py-14">
+                    <EmptyHeader>
+                        <EmptyTitle className="text-app-body text-app-ink font-medium">{emptyTitle}</EmptyTitle>
+                        <EmptyDescription className="text-app-label text-app-muted max-w-96">
+                            {emptyLine}
+                        </EmptyDescription>
+                    </EmptyHeader>
+                    <EmptyContent className="mt-0">{emptyAction}</EmptyContent>
+                </Empty>
+            </section>
+        );
+    }
+
+    const lastValue = last?.spent ?? 0;
+    const ticks = tickIndexes(points.length)
+        .map((index) => points[index]?.day)
+        .filter((day): day is string => day !== undefined);
+    const config = {
+        spent: { label: copy.kpi.spent.value, color: "var(--color-app-trace)" },
+        previous: { label: copy.pace.previous.value, color: "var(--color-app-ghost)" },
     };
+    const annotationCallouts: AnnotationCallout[] = callouts.flatMap((callout) => {
+        const point = calloutPoint(points, callout);
+        if (!point) {
+            return [];
+        }
+        const category = ledger.categories.get(callout.topId);
+        return [
+            {
+                amount: money(callout.amount, ledger.currency),
+                day: callout.day,
+                label: category ? categoryName(category) : "",
+                point,
+            },
+        ];
+    });
+    const summary = last
+        ? [
+              `${names.current.long} ${date.full(last.day)} ${money(last.spent, ledger.currency)}`,
+              `${names.previous.long} ${date.full(last.priorDay)} ${money(last.previous, ledger.currency)}`,
+              ...annotationCallouts.map((callout) => `${callout.label} ${date.full(callout.day)} ${callout.amount}`),
+          ].join(". ")
+        : "";
+    const currentEnd: EndAnnotation | null = last
+        ? { amount: money(last.spent, ledger.currency), name: names.current.short, value: last.spent }
+        : null;
+    const previousEnd: EndAnnotation | null =
+        last && compare
+            ? { amount: money(last.previous, ledger.currency), name: names.previous.short, value: last.previous }
+            : null;
+    const formatTick = (value: string, before: string | undefined) => {
+        if (value === lastDay && lastDay === ledger.today) {
+            return copy.pace.today({ day: date.dayNumber(ledger.today) }).value;
+        }
+        return before?.slice(0, 7) === value.slice(0, 7) ? date.dayNumber(value) : date.day(value);
+    };
+
     return (
-        <div className="@container mt-4">
-            <div className="flex h-32 gap-3 pe-1.5 pt-1 pb-7 @md:h-[221px]">
-                <div
-                    aria-hidden
-                    className="dash-figure text-app-caption text-app-muted hidden flex-col justify-between text-right @md:flex"
-                >
-                    {GRID.map((tick) => (
-                        <span className="h-0 leading-none" key={tick}>
-                            <span className="block -translate-y-1/2">{label(tick * step)}</span>
-                        </span>
-                    ))}
-                </div>
-                <div className="has-focus-visible:outline-app-tint relative min-w-0 flex-1 has-focus-visible:outline-2 has-focus-visible:outline-offset-4">
-                    <div aria-hidden className="absolute inset-0 flex flex-col justify-between">
-                        {GRID.map((tick) => (
-                            <div className="border-app-rule border-t border-dashed last:border-solid" key={tick} />
-                        ))}
-                    </div>
-                    <Lines ceiling={ceiling} compare={compare} points={points} />
-                    <Dates points={points} />
-                    <Cursor ceiling={ceiling} compare={compare} points={points} />
-                </div>
+        <section className="min-w-0">
+            <div className="flex items-center justify-between gap-3 @4xl:hidden">
+                <h2 className="text-app-compact font-semibold">{copy.pace.title}</h2>
+                <EveryDayTrigger />
             </div>
-        </div>
+            <figure aria-describedby={summaryId} aria-label={copy.pace.title.value} className="m-0 min-w-0">
+                <div className="app-home-chart-in mt-2 h-[230px] w-full @4xl:h-[260px]">
+                    <Suspense fallback={null}>
+                        <PacePlot
+                            callouts={annotationCallouts}
+                            compare={compare}
+                            config={config}
+                            current={currentEnd}
+                            formatAmount={(value) => money(value, ledger.currency)}
+                            formatDay={date.full}
+                            formatTick={formatTick}
+                            lastDay={lastDay}
+                            lastValue={lastValue}
+                            points={points}
+                            previous={previousEnd}
+                            ticks={ticks}
+                        />
+                    </Suspense>
+                </div>
+                <figcaption className="sr-only" id={summaryId}>
+                    {summary}
+                </figcaption>
+            </figure>
+        </section>
     );
 }
