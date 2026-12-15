@@ -1,9 +1,8 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import PostHog, { PostHogPersistedProperty } from "posthog-react-native";
-import type { PostHogCustomStorage } from "posthog-react-native";
+import type { PostHogCustomStorage, PostHogOptions } from "posthog-react-native";
 import { Platform } from "react-native";
 
-import { META } from "@/data/app-meta-registry";
 import { groupStacklessExceptions } from "@/domain/exception-grouping";
 import { scrubQueryParams } from "@/domain/exception-scrub";
 import { dropLaunchUrl } from "@/domain/launch-url-scrub";
@@ -18,44 +17,79 @@ const crashStorage: PostHogCustomStorage = {
     setItem: (key, value) => AsyncStorage.setItem(`${CRASH_STORAGE_PREFIX}${key}`, value),
 };
 
-export const posthog =
-    !__DEV__ && ENV.EXPO_PUBLIC_POSTHOG_PROJECT_TOKEN
-        ? new PostHog(ENV.EXPO_PUBLIC_POSTHOG_PROJECT_TOKEN, {
-              before_send: [scrubQueryParams, groupStacklessExceptions, dropLaunchUrl],
-              customAppProperties: (properties) => ({
-                  ...properties,
-                  $os_name: Platform.select({ android: "Android", ios: "iOS" }),
-              }),
-              defaultOptIn: META.shareAnalytics.default,
-          })
-        : null;
+const options = {
+    customAppProperties: (properties) => ({
+        ...properties,
+        $os_name: Platform.select({ android: "Android", ios: "iOS" }),
+    }),
+    disableSurveys: true,
+    host: ENV.EXPO_PUBLIC_POSTHOG_REGION === "eu" ? "https://eu.i.posthog.com" : "https://us.i.posthog.com",
+} satisfies PostHogOptions;
 
-export const crashReporter =
-    !__DEV__ && ENV.EXPO_PUBLIC_POSTHOG_PROJECT_TOKEN
-        ? new PostHog(ENV.EXPO_PUBLIC_POSTHOG_PROJECT_TOKEN, {
-              before_send: [scrubQueryParams, groupStacklessExceptions, dropLaunchUrl],
-              captureAppLifecycleEvents: false,
-              customAppProperties: (properties) => ({
-                  ...properties,
-                  $os_name: Platform.select({ android: "Android", ios: "iOS" }),
-              }),
-              customStorage: crashStorage,
-              defaultOptIn: META.shareCrashReports.default,
-              disableGeoip: true,
-              errorTracking: { autocapture: { uncaughtExceptions: true, unhandledRejections: true } },
-              personProfiles: "never",
-              setDefaultPersonProperties: false,
-          })
-        : null;
+// oxlint-disable-next-line import/no-mutable-exports -- callers need a live binding that stays null until the device choices load.
+export let posthog: PostHog | null = null;
+// oxlint-disable-next-line import/no-mutable-exports -- the independent crash client waits for the same device read.
+export let crashReporter: PostHog | null = null;
 
-if (crashReporter) {
-    void crashReporter.ready().then(() => {
-        crashReporter.reset([PostHogPersistedProperty.OptedOut]);
-    });
+let allowAnalytics = false;
+let allowCrashes = false;
+let launchTarget: string | undefined;
+
+export function captureAppLink(target: string, initial: boolean) {
+    if (posthog === null && initial) {
+        launchTarget = target;
+    } else if (allowAnalytics) {
+        posthog?.capture("app_link_opened", { cold_start: initial, target });
+    }
 }
 
-if (purchaseListener) {
-    posthog?.setPersonProperties({ autolog_enabled: purchaseListener.apps().length > 0 });
+export function flushLaunchLink() {
+    if (allowAnalytics && launchTarget !== undefined) {
+        captureAppLink(launchTarget, true);
+        launchTarget = undefined;
+    }
+}
+
+const scrubbers = [scrubQueryParams, groupStacklessExceptions, dropLaunchUrl];
+
+// Persisted SDK grants override defaultOptIn, including during automatic launch events.
+export function startPostHog(share: boolean, crash: boolean) {
+    allowAnalytics = share;
+    allowCrashes = crash;
+    if (!share) {
+        launchTarget = undefined;
+    }
+    const token = ENV.EXPO_PUBLIC_POSTHOG_PROJECT_TOKEN;
+    if (__DEV__ || !token || posthog !== null) {
+        return;
+    }
+    posthog = new PostHog(token, {
+        ...options,
+        before_send: [(event) => (allowAnalytics ? event : null), ...scrubbers],
+        defaultOptIn: share,
+    });
+    const reporter = new PostHog(token, {
+        ...options,
+        before_send: [(event) => (allowCrashes ? event : null), ...scrubbers],
+        captureAppLifecycleEvents: false,
+        customStorage: crashStorage,
+        defaultOptIn: crash,
+        disableGeoip: true,
+        disableRemoteFeatureFlags: true,
+        errorTracking: {
+            autocapture: { uncaughtExceptions: true, unhandledRejections: true },
+            exceptionSteps: { enabled: false },
+        },
+        personProfiles: "never",
+        setDefaultPersonProperties: false,
+    });
+    crashReporter = reporter;
+    void reporter.ready().then(() => {
+        reporter.reset([PostHogPersistedProperty.OptedOut]);
+    });
+    if (purchaseListener) {
+        posthog.setPersonProperties({ autolog_enabled: purchaseListener.apps().length > 0 });
+    }
 }
 
 // A bare reset() also clears the stored opt-out, so analytics would restart for someone who turned them off.
