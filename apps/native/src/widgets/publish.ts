@@ -2,6 +2,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { Platform } from "react-native";
 
+import { ledgerZoneOf } from "@/data/ledger-zone";
 import { appliedWriteIds } from "@/data/pending-writes-core";
 import { buildWalletPush } from "@/data/wallet-push";
 import type { Database } from "@/db/client";
@@ -30,7 +31,8 @@ export const publishWidgets = Effect.fn("Widgets.publish")(function* publishWidg
         const now = yield* DateTime.nowAsDate;
         const appliedSince = now.getTime() - APPLIED_WINDOW_MS;
         const applied = yield* appliedWriteIds(db, appliedSince);
-        const props = yield* buildWidgetProps(db, now);
+        const zone = yield* ledgerZoneOf(db);
+        const props = yield* buildWidgetProps(db, now, zone);
 
         // Past-dated entries are dropped; the earliest end wins, or a tile on another view stays stale a whole period.
         yield* Effect.sync(() => {
@@ -89,7 +91,7 @@ export const publishWidgets = Effect.fn("Widgets.publish")(function* publishWidg
                 },
                 categories: props.categories,
                 currency: props.currency,
-                dateLabel: formatUpcomingDate(now).toUpperCase(),
+                dateLabel: formatUpcomingDate(now, undefined, zone).toUpperCase(),
                 entries: props.watchEntries,
                 money: {
                     cents: props.showCents,
@@ -109,6 +111,7 @@ export const publishWidgets = Effect.fn("Widgets.publish")(function* publishWidg
                     yesterday: translateNow("common.yesterday").toUpperCase(),
                 },
                 publishedAt: now.getTime(),
+                timeZone: zone.timeZone,
                 todayLabel: props.Log.todayLabel,
                 todaySpent: props.Log.todaySpent,
                 week: props.week,
