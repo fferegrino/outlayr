@@ -1,8 +1,9 @@
 import type { LedgerCalendar } from "@outlayr/money/calendar";
-import { occurrenceId } from "@outlayr/money/occurrence";
+import { occurrenceId, occurrenceRule, occurrenceSlot, readOccurrencePeriod } from "@outlayr/money/occurrence";
 import { zonedCalendar } from "@outlayr/money/zoned-calendar";
 import {
     and,
+    notExists,
     asc,
     eq,
     exists,
@@ -12,6 +13,7 @@ import {
     isNotNull,
     isNull,
     ne,
+    or,
     sql,
 } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
@@ -28,9 +30,13 @@ import {
     installmentPlans,
     installments,
     mainBudget,
+    occurrenceSlotSql,
     outbox,
     outsidePayments,
+    tags,
     transactions,
+    transactionAttachments,
+    transactionSplits,
     transactionTags,
     transfers,
 } from "@/db/schema";
@@ -42,7 +48,9 @@ import { chunkRows } from "@/lib/chunk";
 import type { CloudError } from "@/lib/cloud-error";
 
 import { Meta } from "./app-meta-core";
+import { restoreEntry, tombstone } from "./deletion-plan";
 import { ledgerZoneOf } from "./ledger-zone";
+import { legacyOccurrenceOwner, oneOff } from "./occurrence-guard";
 import { needsUpload } from "./photo-sync-core";
 import { getOrCreateDeviceId, getSyncCursor, isSyncEnabled, setSyncCursor } from "./sync-outbox-core";
 import { SYNCED_SPECS, SYNCED_TABLES } from "./sync-tables";
@@ -93,6 +101,16 @@ export const PULL_PAGE_LIMIT = 1000;
 
 /** Chunked against SQLite's bound-variable limit; `outboxPending`'s lookups share it with `rowsById`. */
 export const ID_CHUNK = 300;
+
+// Tables an entry's delete or restore cascades into, so their subscribers refresh.
+const ENTRY_CASCADE = [
+    "transactions",
+    "transfers",
+    "installmentPlans",
+    "installments",
+    "outsidePayments",
+    "installmentAllocations",
+] as const satisfies readonly SyncedTable[];
 
 /** No `Date`: `toWireFields` encodes `dates` to epoch ms, and a stray `Date` would come back as text. */
 type WireValue = boolean | number | string | null;
@@ -163,6 +181,7 @@ function toWireFields(spec: SyncedTableSpec, row: Row): WireFields {
 }
 
 const isWireEpoch = Schema.is(Schema.Finite);
+const isWireBoolean = Schema.is(Schema.Boolean);
 const isWireString = Schema.is(Schema.String);
 
 function toLocalDate(value: WireValue): Date | null {
@@ -532,18 +551,38 @@ export const writePulledRows = Effect.fn("SyncCore.writePulledRows")(function* w
     const carriedLeads = reminderLeads(winners, existing.get("transactions"));
     let calendar: LedgerCalendar | null | undefined;
     const replicatedVerbatim: PulledRow[] = [];
+    const corrected = new Set<string>();
+    const purchases = new Set<string>();
+    let applied = 0;
+    // A new occurrence must compete with the edited or released slot, never its stale local copy.
+    const localCharges = existing.get("transactions");
+    const isNewCharge = (row: PulledRow) =>
+        row.table === "transactions" && row.fields.occurrencePeriod != null && !localCharges?.has(row.localId);
+    if (
+        winners.some(
+            (row) => row.table === "transactions" && localCharges?.get(row.localId)?.occurrencePeriod != null
+        ) &&
+        winners.some(isNewCharge)
+    ) {
+        winners.sort((a, b) => Number(isNewCharge(a)) - Number(isNewCharge(b)));
+    }
     // R3 resolution inside writeRow reads the budgets an earlier winner left live, so the winners must be
     // written one at a time.
     for (const row of winners) {
+        const local = existing.get(row.table)?.get(row.localId);
         const dated = row.table === "transactions" || row.table === "transfers";
         if (dated && calendar === undefined) {
             const zone = yield* ledgerZoneOf(db).pipe(Effect.mapError(failedAt("read")));
             calendar = zone.timeZone === null ? null : zonedCalendar(zone).calendar;
         }
+        const resolved =
+            row.table === "transactions"
+                ? yield* resolveOccurrence(db, row, local, now, corrected, carriedLeads, purchases)
+                : row;
         const outcome = yield* writeRow(
             db,
-            row,
-            existing.get(row.table)?.get(row.localId),
+            resolved,
+            local,
             now,
             dated ? calendar : null,
             carriedLeads.get(row.localId)
@@ -555,15 +594,18 @@ export const writePulledRows = Effect.fn("SyncCore.writePulledRows")(function* w
         if (outcome === "verbatim") {
             replicatedVerbatim.push(row);
         }
+        applied += 1;
         touched.add(row.table);
     }
 
     // Cleared in the same transaction, so a pulled row is never queued to echo back to the server.
     const cleared = groupByTable(
-        replicatedVerbatim.map((row) => ({
-            localId: row.localId,
-            tableName: row.table,
-        }))
+        replicatedVerbatim
+            .filter((row) => row.table !== "transactions" || !corrected.has(row.localId))
+            .map((row) => ({
+                localId: row.localId,
+                tableName: row.table,
+            }))
     );
     for (const [table, entries] of cleared) {
         for (const chunk of chunkRows(
@@ -577,6 +619,7 @@ export const writePulledRows = Effect.fn("SyncCore.writePulledRows")(function* w
     }
 
     // After the outbox clear, so these tombstones stay queued and reach the other device.
+    yield* reconcileDuplicates(db, winners, purchases, corrected, touched, now);
     if (yield* reconcileMainBudget(db, now)) {
         touched.add("mainBudget");
     }
@@ -584,7 +627,7 @@ export const writePulledRows = Effect.fn("SyncCore.writePulledRows")(function* w
     if (!keepCursor) {
         yield* setSyncCursor(db, page.cursor);
     }
-    return { applied: winners.length, tables: [...touched] };
+    return { applied, tables: [...touched] };
 });
 
 /**
@@ -680,6 +723,444 @@ function changesNothing(local: Row | undefined, values: Row): boolean {
     );
 }
 
+const occurrenceRival = Effect.fn("SyncCore.occurrenceRival")(function* occurrenceRival(
+    db: Database,
+    row: PulledRow,
+    isInsert: boolean
+) {
+    const {
+        date,
+        recurringType,
+        recurringAnchorDay,
+        recurringCoefficient,
+        occurrencePeriod,
+        amount,
+        currency,
+        income,
+        recurringEndDate,
+    } = row.fields;
+    if (isWireString(occurrencePeriod)) {
+        const [owner] = yield* query("read", () =>
+            db
+                .select()
+                .from(transactions)
+                .where(
+                    and(
+                        isNotNull(transactions.occurrencePeriod),
+                        eq(occurrenceSlotSql(transactions.occurrencePeriod), occurrenceSlot(occurrencePeriod))
+                    )
+                )
+        );
+        if (owner !== undefined) {
+            return owner.id === row.localId ? null : owner;
+        }
+    }
+    if (
+        isInsert &&
+        row.deletedAt === null &&
+        row.fields.onceRecurring === true &&
+        isWireEpoch(amount) &&
+        (isWireString(currency) || currency === null) &&
+        isWireBoolean(income) &&
+        isWireEpoch(date) &&
+        isWireEpoch(recurringType) &&
+        isWireEpoch(recurringAnchorDay) &&
+        isWireEpoch(recurringCoefficient)
+    ) {
+        const id = yield* query("read", () =>
+            legacyOccurrenceOwner(db, {
+                amount,
+                currency,
+                income,
+                recurringEndDate: toLocalDate(recurringEndDate ?? null),
+                date: DateTime.toDate(DateTime.makeUnsafe(date)),
+                id: row.localId,
+                occurrencePeriod: isWireString(occurrencePeriod) ? occurrencePeriod : null,
+                recurringAnchorDay,
+                recurringCoefficient,
+                recurringType,
+            })
+        );
+        if (id !== null) {
+            const [owner] = yield* query("read", () => db.select().from(transactions).where(eq(transactions.id, id)));
+            return owner ?? null;
+        }
+    }
+    return null;
+});
+
+function changedSinceGeneration(period: WireValue | undefined, updatedAt: number, date: WireValue | undefined) {
+    const generated = isWireString(period) ? readOccurrencePeriod(period) : null;
+    return generated !== null && (updatedAt !== generated.created || date !== generated.date);
+}
+
+function occurrenceEdited(row: WireRow, other: WireRow) {
+    if (row.restoredAt != null || changedSinceGeneration(row.fields.occurrencePeriod, row.updatedAt, row.fields.date)) {
+        return true;
+    }
+    // An edit can share the creation stamp, and legacy rows have no stamp to compare.
+    return SYNCED_SPECS.transactions.pushed.some(
+        (name) =>
+            !["date", "day", "month", "occurrencePeriod", "feeForId", "amountUsd", "exchangeRate"].includes(name) &&
+            (row.fields[name] ?? null) !== (other.fields[name] ?? null)
+    );
+}
+
+function changedSchedule(fields: WireFields) {
+    const {
+        occurrencePeriod,
+        date,
+        recurringType,
+        recurringCoefficient,
+        recurringAnchorDay,
+        recurringEndDate,
+        amount,
+        currency,
+        income,
+    } = fields;
+    const generated = isWireString(occurrencePeriod) ? readOccurrencePeriod(occurrencePeriod) : null;
+    if (
+        !generated ||
+        !isWireEpoch(recurringType) ||
+        recurringType === 0 ||
+        !isWireEpoch(recurringCoefficient) ||
+        !isWireEpoch(amount) ||
+        !isWireBoolean(income)
+    ) {
+        return false;
+    }
+    return (
+        date !== generated.date ||
+        recurringAnchorDay !== generated.anchor ||
+        occurrenceRule({
+            recurringType,
+            recurringCoefficient,
+            recurringAnchorDay: generated.anchor ?? null,
+            recurringEndDate: isWireEpoch(recurringEndDate) ? recurringEndDate : null,
+            amount,
+            currency: isWireString(currency) ? currency : null,
+            income,
+        }) !== generated.rule
+    );
+}
+
+const hasExtras = Effect.fn("SyncCore.hasExtras")(function* hasExtras(db: Database, id: string) {
+    for (const table of [transactionSplits, transactionAttachments]) {
+        const [link] = yield* query("read", () =>
+            db
+                .select({ id: table.id })
+                .from(table)
+                .where(and(eq(table.transactionId, id), isNull(table.deletedAt)))
+                .limit(1)
+        );
+        if (link) {
+            return true;
+        }
+    }
+    // A tag deleted on a peer leaves offline links live, and those are not the user keeping the charge.
+    const [tagged] = yield* query("read", () =>
+        db
+            .select({ id: transactionTags.id })
+            .from(transactionTags)
+            .where(
+                and(
+                    eq(transactionTags.transactionId, id),
+                    isNull(transactionTags.deletedAt),
+                    notExists(
+                        db
+                            .select({ id: tags.id })
+                            .from(tags)
+                            .where(and(eq(tags.id, transactionTags.tagId), isNotNull(tags.deletedAt)))
+                    )
+                )
+            )
+            .limit(1)
+    );
+    return tagged !== undefined;
+});
+
+function purchaseId(charge: WireRow) {
+    return isWireString(charge.fields.feeForId) ? charge.fields.feeForId : charge.localId;
+}
+
+function compareOccurrences(row: WireRow, rival: WireRow) {
+    const carries = (charge: WireRow) =>
+        charge.deletedAt === null && charge.fields.occurrencePeriod != null && charge.fields.recurringType !== 0;
+    const bothCarry = carries(row) && carries(rival);
+    // Preserve a changed schedule over the original. Equal claims still resolve identically on either device.
+    const edited = bothCarry && changedSchedule(row.fields);
+    const preferEdit = bothCarry && edited !== changedSchedule(rival.fields);
+    // A user deletion keeps the slot. Fees break ties on the purchase id.
+    const wins =
+        (row.deletedAt === null) === (rival.deletedAt === null)
+            ? purchaseId(row) < purchaseId(rival)
+            : row.deletedAt !== null;
+    return { bothCarry, preferEdit, incomingWins: preferEdit ? edited : wins };
+}
+
+const recoverOfflineEdit = Effect.fn("SyncCore.recoverOfflineEdit")(function* recoverOfflineEdit(
+    db: Database,
+    row: PulledRow,
+    local: Row,
+    now: Date
+) {
+    // Only undo a stale duplicate correction. A user deleting a restored duplicate still wins under R1.
+    if (row.restoredAt == null && local.deletedAt == null) {
+        const fields = toWireFields(SYNCED_SPECS.transactions, local);
+        const updatedAt = toEpoch(local.updatedAt) ?? 0;
+        if (
+            fields.date !== row.fields.date ||
+            occurrenceEdited({ ...row, fields, updatedAt, restoredAt: toEpoch(local.restoredAt) }, row) ||
+            (yield* hasExtras(db, row.localId))
+        ) {
+            const restoredAt = Math.max(now.getTime(), era(row) + 1, updatedAt + 1);
+            return {
+                ...row,
+                // The winner may be on the next page. Keep the slot until it arrives to settle the schedule.
+                fields: { ...row.fields, ...fields },
+                deletedAt: null,
+                restoredAt,
+                updatedAt: restoredAt,
+            };
+        }
+    }
+    return null;
+});
+
+const resolveOccurrence = Effect.fn("SyncCore.resolveOccurrence")(function* resolveOccurrence(
+    db: Database,
+    row: PulledRow,
+    local: Row | undefined,
+    now: Date,
+    corrected: Set<string>,
+    carriedLeads: Map<string, number>,
+    purchases: Set<string>
+) {
+    if (local && row.deletedAt !== null && row.fields.occurrencePeriod === `duplicate/${row.localId}`) {
+        const recovered = yield* recoverOfflineEdit(db, row, local, now);
+        if (recovered) {
+            corrected.add(row.localId);
+            purchases.add(purchaseId(recovered));
+            return recovered;
+        }
+    }
+    if (local?.occurrencePeriod != null && row.fields.occurrencePeriod === null) {
+        purchases.add(row.localId);
+    }
+    if (local && local.occurrencePeriod === row.fields.occurrencePeriod) {
+        return row;
+    }
+    const owner = yield* occurrenceRival(db, row, local === undefined);
+    if (!owner) {
+        return row;
+    }
+    const rival = {
+        localId: owner.id,
+        table: row.table,
+        fields: toWireFields(SYNCED_SPECS.transactions, owner),
+        updatedAt: owner.updatedAt.getTime(),
+        deletedAt: toEpoch(owner.deletedAt),
+        restoredAt: toEpoch(owner.restoredAt),
+    };
+    const { bothCarry, preferEdit, incomingWins } = compareOccurrences(row, rival);
+    const loser = incomingWins ? rival : row;
+    const winner = incomingWins ? row : rival;
+    const keep =
+        loser.deletedAt === null &&
+        (preferEdit || occurrenceEdited(loser, winner) || (yield* hasExtras(db, loser.localId)));
+    if (keep && (loser.fields.occurrencePeriod == null || winner.fields.occurrencePeriod == null)) {
+        return row;
+    }
+    // A settled winner may already have handed the chain forward. Releasing an unchanged carrier would fork it.
+    const retire =
+        keep &&
+        loser.fields.recurringType !== 0 &&
+        winner.deletedAt === null &&
+        (bothCarry || !changedSchedule(loser.fields));
+    const updatedAt = Math.max(now.getTime(), loser.updatedAt + 1);
+    const deletedAt = keep ? null : (loser.deletedAt ?? updatedAt);
+    const occurrencePeriod = !keep && loser.deletedAt === null ? `duplicate/${loser.localId}` : null;
+    corrected.add(loser.localId);
+    purchases.add(purchaseId(loser));
+    if (!incomingWins) {
+        return { ...row, fields: { ...row.fields, ...(retire && oneOff), occurrencePeriod }, deletedAt, updatedAt };
+    }
+    if (
+        (!keep || retire) &&
+        owner.reminderLeadDays !== null &&
+        row.deletedAt === null &&
+        row.fields.recurringType !== 0
+    ) {
+        carriedLeads.set(row.localId, owner.reminderLeadDays);
+    }
+    yield* query("write", () =>
+        db
+            .update(transactions)
+            .set({
+                ...(retire && oneOff),
+                occurrencePeriod,
+                deletedAt: toLocalDate(deletedAt),
+                updatedAt: DateTime.toDate(DateTime.makeUnsafe(updatedAt)),
+                reminderLeadDays: deletedAt === null && !retire ? owner.reminderLeadDays : null,
+            })
+            .where(eq(transactions.id, owner.id))
+    );
+    return row;
+});
+
+// Adds every purchase a pulled row could decide, resolving plans and fees to the purchase that owns them.
+const pulledPurchases = Effect.fn("SyncCore.pulledPurchases")(function* pulledPurchases(
+    db: Database,
+    rows: readonly PulledRow[],
+    purchases: Set<string>
+) {
+    const plans = new Set<string>();
+    for (const row of rows) {
+        if (isWireString(row.fields.planId)) {
+            plans.add(row.fields.planId);
+        }
+        const { transactionId, splitForId, feeForId, occurrencePeriod } = row.fields;
+        if (
+            row.table === "transactions" &&
+            (occurrencePeriod === `duplicate/${row.localId}` || (row.restoredAt != null && occurrencePeriod == null))
+        ) {
+            purchases.add(purchaseId(row));
+        }
+        for (const id of [transactionId, splitForId, feeForId]) {
+            if (isWireString(id)) {
+                purchases.add(id);
+            }
+        }
+    }
+    for (const ids of chunkRows([...plans], ID_CHUNK)) {
+        const orders = yield* query("read", () =>
+            db
+                .select({ id: installmentPlans.transactionId })
+                .from(installmentPlans)
+                .where(inArray(installmentPlans.id, ids))
+        );
+        for (const order of orders) {
+            purchases.add(order.id);
+        }
+    }
+    // A late tag can land on a generated fee, so judge the fee's purchase, which owns the pair.
+    for (const ids of chunkRows([...purchases], ID_CHUNK)) {
+        const fees = yield* query("read", () =>
+            db
+                .select({ id: transactions.id, purchase: transactions.feeForId })
+                .from(transactions)
+                .where(and(inArray(transactions.id, ids), isNotNull(transactions.feeForId)))
+        );
+        for (const fee of fees) {
+            purchases.delete(fee.id);
+            if (fee.purchase !== null) {
+                purchases.add(fee.purchase);
+            }
+        }
+    }
+});
+
+// A fee or a link may arrive before its purchase, on a later page, or after a peer corrected the purchase.
+const reconcileDuplicates = Effect.fn("SyncCore.reconcileDuplicates")(function* reconcileDuplicates(
+    db: Database,
+    rows: readonly PulledRow[],
+    purchases: Set<string>,
+    corrected: Set<string>,
+    touched: Set<SyncedTable>,
+    now: Date
+) {
+    yield* pulledPurchases(db, rows, purchases);
+    for (const ids of chunkRows([...purchases], ID_CHUNK)) {
+        const synthetic = and(
+            isNotNull(transactions.deletedAt),
+            sql`${transactions.occurrencePeriod} = ('duplicate/' || ${transactions.id})`
+        );
+        const feeParents = db
+            .select({ id: transactions.feeForId })
+            .from(transactions)
+            .where(and(inArray(transactions.feeForId, ids), synthetic));
+        const parents = yield* query("read", () =>
+            db
+                .select()
+                .from(transactions)
+                .where(or(and(inArray(transactions.id, ids), synthetic), inArray(transactions.id, feeParents)))
+        );
+
+        for (const parent of parents) {
+            const { id, deletedAt, occurrencePeriod } = parent;
+            const duplicate = deletedAt !== null && occurrencePeriod === `duplicate/${id}`;
+            if (
+                !duplicate &&
+                (deletedAt !== null ||
+                    (occurrencePeriod !== null && !changedSchedule(toWireFields(SYNCED_SPECS.transactions, parent))))
+            ) {
+                continue;
+            }
+            const fees = yield* query("read", () =>
+                db.select().from(transactions).where(eq(transactions.feeForId, id))
+            );
+            if (duplicate) {
+                let editedFee = false;
+                for (const fee of fees) {
+                    // A fee without a period was added by hand or released its slot when edited, so it is the user's.
+                    const edited =
+                        fee.deletedAt === null &&
+                        (fee.restoredAt !== null ||
+                            corrected.has(fee.id) ||
+                            fee.occurrencePeriod === null ||
+                            changedSinceGeneration(fee.occurrencePeriod, fee.updatedAt.getTime(), fee.date.getTime()));
+                    const standing = fee.deletedAt === null || fee.occurrencePeriod === `duplicate/${fee.id}`;
+                    if (edited || (standing && (yield* hasExtras(db, fee.id)))) {
+                        editedFee = true;
+                        break;
+                    }
+                }
+                if (!editedFee && !(yield* hasExtras(db, id))) {
+                    // Mark child fees as synthetic too, so a late offline edit can recover the pair.
+                    yield* query("write", () =>
+                        db
+                            .update(transactions)
+                            .set({ occurrencePeriod: sql`'duplicate/' || ${transactions.id}` })
+                            .where(and(eq(transactions.feeForId, id), isNull(transactions.deletedAt)))
+                    );
+                    yield* tombstone(db, "row", id, deletedAt).pipe(Effect.mapError(failedAt("write")));
+                    for (const name of ENTRY_CASCADE) {
+                        touched.add(name);
+                    }
+                    continue;
+                }
+            }
+            for (const taken of [parent, ...fees]) {
+                if (taken.deletedAt !== null && taken.occurrencePeriod === `duplicate/${taken.id}`) {
+                    const stamp = restoreStamp(taken, now);
+                    if (taken === parent) {
+                        // The synthetic delete cascaded like a user delete, so its loans and plans come back with it.
+                        yield* restoreEntry(db, taken.id, { deletedAt: taken.deletedAt, now, restoredAt: stamp }).pipe(
+                            Effect.mapError(failedAt("write"))
+                        );
+                        for (const name of ENTRY_CASCADE) {
+                            touched.add(name);
+                        }
+                    }
+                    yield* query("write", () =>
+                        db
+                            .update(transactions)
+                            .set({
+                                ...oneOff,
+                                occurrencePeriod: null,
+                                deletedAt: null,
+                                restoredAt: stamp,
+                                updatedAt: stamp,
+                            })
+                            .where(eq(transactions.id, taken.id))
+                    );
+                    touched.add("transactions");
+                }
+            }
+        }
+    }
+});
+
 const writeRow = Effect.fn("SyncCore.writeRow")(function* writeRow(
     db: Database,
     row: PulledRow,
@@ -700,6 +1181,13 @@ const writeRow = Effect.fn("SyncCore.writeRow")(function* writeRow(
         ...toLocalFields(spec, row.fields),
         [spec.id.name]: row.localId,
     } satisfies Row;
+    if (
+        row.table === "transactions" &&
+        row.fields.occurrencePeriod === undefined &&
+        isWireString(local?.occurrencePeriod)
+    ) {
+        values.occurrencePeriod = local.occurrencePeriod;
+    }
     if (calendar && values.date instanceof Date && Number.isFinite(values.date.getTime())) {
         const { day, month } = calendar(values.date);
         values.day = day;
@@ -729,7 +1217,11 @@ const writeRow = Effect.fn("SyncCore.writeRow")(function* writeRow(
         values.reminderLeadDays = null;
     }
     // The successor inherits the lead the retiring carrier held here, unless it already chose one.
-    if (carriedLead !== undefined && (local === undefined || local.reminderLeadDays == null)) {
+    if (
+        carriedLead !== undefined &&
+        !retiresSchedule(values) &&
+        (local === undefined || local.reminderLeadDays == null)
+    ) {
         values.reminderLeadDays = carriedLead;
     }
     if (!rewritten && changesNothing(local, values)) {
