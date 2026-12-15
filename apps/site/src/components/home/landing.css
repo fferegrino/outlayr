@@ -196,3 +196,11 @@
 .ld-page [data-app-replica] {
     content-visibility: auto;
 }
+
+/* Chrome still lays out `auto` content while the page loads, so below the hero a phone stays hidden until home.ts
+   marks its section near. Its labelled role="img" parent stays outside, so screen readers keep the description. */
+@media screen {
+    .js .ld-page > section:not(.ld-hero, [data-near]) [data-app-replica] {
+        content-visibility: hidden;
+    }
+}
