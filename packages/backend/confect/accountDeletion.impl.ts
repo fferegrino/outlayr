@@ -21,6 +21,7 @@ import {
     DatabaseWriter,
     MutationCtx,
     MutationRunner,
+    QueryCtx,
     QueryRunner,
     Scheduler,
 } from "./_generated/services";
@@ -41,8 +42,9 @@ import {
 import type { DeletionJob } from "./accountDeletion";
 import spec from "./accountDeletion.spec";
 import { forgetBankUser } from "./banking";
-import { purgeUserBatch } from "./lib/account";
-import { requireUserId } from "./lib/auth";
+import { deleteCaptureKeys, purgeUserBatch } from "./lib/account";
+import { Unauthenticated } from "./lib/auth";
+import { deletionStarted, isDeleting, sessionUserIgnoringDeletion } from "./lib/authUser";
 import { tryOpenGrant } from "./lib/bankGrant";
 import { appleRevokeClients, decryptStoredToken } from "./lib/betterAuth";
 import { appleConfig, convexSiteUrl } from "./lib/config";
@@ -67,15 +69,6 @@ const requireUnexpiredDeletionJob = Effect.fn("AccountDeletion.requireUnexpiredD
         const at = yield* Clock.currentTimeMillis;
         if (job.phase === "prepared" && job.expiresAt <= at) {
             return yield* new DeletionRefused({ reason: "expired" });
-        }
-    }
-);
-
-const requireUnexpiredPreparedJob = Effect.fn("AccountDeletion.requireUnexpiredPreparedJob")(
-    function* requireUnexpiredPreparedJob(job: DeletionJob) {
-        yield* requireUnexpiredDeletionJob(job);
-        if (job.phase !== "prepared") {
-            return yield* new DeletionRefused({ reason: "cannotRevokeProviders" });
         }
     }
 );
@@ -112,6 +105,15 @@ const prepareJob = Effect.fn("AccountDeletion.prepareJob")(function* prepareJob(
         .table(accountDeletionJobsTable)
         .index("by_userId", (q) => q.eq("userId", userId))
         .take(DELETION_JOBS_PER_USER);
+    const started = source === "self" ? open.find(deletionStarted) : undefined;
+    if (started) {
+        const resumeSecret = randomSecret();
+        yield* writer
+            .table(accountDeletionJobsTable)
+            .patch(started._id, { secretHash: yield* sha256Hex(resumeSecret) });
+        yield* revokeAccess(userId);
+        return { phase: started.phase, receiptChallenge: randomSecret(), resumeSecret };
+    }
     if (open.length >= DELETION_JOBS_PER_USER) {
         return yield* new DeletionRefused({ reason: "tooManyOpen" });
     }
@@ -148,6 +150,15 @@ const prepareJob = Effect.fn("AccountDeletion.prepareJob")(function* prepareJob(
     return { phase: "prepared" as const, receiptChallenge, resumeSecret };
 });
 
+const isDeletingQuery = FunctionImpl.make(
+    spec,
+    "isDeleting",
+    Effect.fn("AccountDeletion.isDeleting")(function* checkDeletion({ userId }) {
+        const ctx = yield* QueryCtx;
+        return yield* Effect.promise(() => isDeleting(ctx, userId));
+    })
+);
+
 const prepare = FunctionImpl.make(
     spec,
     "prepare",
@@ -155,11 +166,14 @@ const prepare = FunctionImpl.make(
         function* prepare() {
             const ctx = yield* MutationCtx;
             const auth = yield* Auth;
-            const userId = yield* requireUserId(ctx);
+            const user = yield* Effect.promise(() => sessionUserIgnoringDeletion(ctx));
+            if (!user || user.isAnonymous === true) {
+                return yield* new Unauthenticated();
+            }
             const identity = yield* auth.getUserIdentity.pipe(
                 Effect.catchTags({ NoUserIdentityFoundError: () => Effect.succeed(null) })
             );
-            const { receiptChallenge, resumeSecret } = yield* prepareJob(userId, identity?.tokenIdentifier, "self");
+            const { receiptChallenge, resumeSecret } = yield* prepareJob(user._id, identity?.tokenIdentifier, "self");
             return { receiptChallenge, resumeSecret };
         },
         Effect.catchTags({
@@ -269,11 +283,9 @@ const submitGoogleLocalReceipt = FunctionImpl.make(
                 return yield* new DeletionRefused({ reason: "notFound" });
             }
             yield* requireUnexpiredDeletionJob(job);
-            if (job.phase === "providersRevoked" && job.provider === "googleLocalReceipt") {
-                yield* consumeGoogleLocalReceipt(job, args.receiptChallenge);
+            if (deletionStarted(job)) {
                 return publicStatus(job);
             }
-            yield* requireUnexpiredPreparedJob(job);
             const consumed = yield* consumeGoogleLocalReceipt(job, args.receiptChallenge);
             yield* writer.table(accountDeletionJobsTable).patch(job._id, {
                 googleReceiptChallengeHash: null,
@@ -281,6 +293,7 @@ const submitGoogleLocalReceipt = FunctionImpl.make(
                 phase: consumed.phase,
                 provider: consumed.provider,
             });
+            yield* revokeAccess(job.userId);
             return publicStatus(consumed);
         },
         refusedAsConvexError,
@@ -299,13 +312,13 @@ const recordAppleRevocation = FunctionImpl.make(
                 return yield* new DeletionRefused({ reason: "notFound" });
             }
             yield* requireUnexpiredDeletionJob(job);
-            if (job.phase === "providersRevoked" && job.provider === "appleServerRevoked") {
+            if (deletionStarted(job)) {
                 return publicStatus(job);
             }
-            yield* requireUnexpiredPreparedJob(job);
             yield* writer
                 .table(accountDeletionJobsTable)
                 .patch(job._id, { phase: "providersRevoked", provider: "appleServerRevoked" });
+            yield* revokeAccess(job.userId);
             return publicStatus({ ...job, phase: "providersRevoked" });
         },
         refusedAsConvexError,
@@ -325,10 +338,9 @@ const recordCredentialOnly = FunctionImpl.make(
                 return yield* new DeletionRefused({ reason: "notFound" });
             }
             yield* requireUnexpiredDeletionJob(job);
-            if (job.phase === "providersRevoked" && job.provider === "credentialOnly") {
+            if (deletionStarted(job)) {
                 return publicStatus(job);
             }
-            yield* requireUnexpiredPreparedJob(job);
             const { userId } = job;
             if (!userId) {
                 return yield* new DeletionRefused({ reason: "missingUserLinkage" });
@@ -339,6 +351,7 @@ const recordCredentialOnly = FunctionImpl.make(
             yield* writer
                 .table(accountDeletionJobsTable)
                 .patch(job._id, { phase: "providersRevoked", provider: "credentialOnly" });
+            yield* revokeAccess(userId);
             return publicStatus({ ...job, phase: "providersRevoked" });
         },
         refusedAsConvexError,
@@ -468,6 +481,15 @@ const revokeAgentConnections = Effect.fn("AccountDeletion.revokeAgentConnections
     }
 });
 
+const revokeAccess = Effect.fn("AccountDeletion.revokeAccess")(function* revokeAccess(userId: string | null) {
+    if (userId === null) {
+        return;
+    }
+    yield* deleteAuthRows("session", userId);
+    yield* revokeAgentConnections(userId);
+    yield* deleteCaptureKeys(yield* MutationCtx, userId);
+});
+
 const advance = FunctionImpl.make(
     spec,
     "advance",
@@ -506,6 +528,12 @@ const advance = FunctionImpl.make(
                 yield* writer.table(accountDeletionJobsTable).patch(job._id, { phase: "authDeleting" });
                 return publicStatus({ ...job, phase: "authDeleting" });
             }
+            // Finish the last sweep and remove the user atomically so a late writer cannot slip between them.
+            const sweep = yield* purgeUserBatch(ctx, userId);
+            if (!sweep.done) {
+                return publicStatus(job);
+            }
+            yield* Effect.promise(() => revenuecat.deleteCustomer(ctx, { appUserId: userId }));
             yield* forgetUsage(userId, job.tokenIdentifier);
             yield* revokeAgentConnections(userId);
             yield* deleteAuthRows("session", userId);
@@ -649,7 +677,10 @@ const resumeUserId = FunctionImpl.make(
                 return yield* new DeletionRefused({ reason: "cannotRevokeApple" });
             }
             yield* requireUnexpiredDeletionJob(job);
-            if (job.phase !== "prepared" || !job.userId) {
+            if (deletionStarted(job)) {
+                return null;
+            }
+            if (!job.userId) {
                 return yield* new DeletionRefused({ reason: "cannotRevokeApple" });
             }
             return job.userId;
@@ -689,6 +720,7 @@ const cleanupExpired = FunctionImpl.make(
 );
 
 export default GroupImpl.make(spec).pipe(
+    Layer.provide(isDeletingQuery),
     Layer.provide(prepare),
     Layer.provide(prepareForGuest),
     Layer.provide(startForGuest),

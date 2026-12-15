@@ -9,9 +9,10 @@ const DeletionStatus = Schema.Struct({
 });
 
 const ResumeArgs = () => ({ resumeSecret: Schema.String });
-const GuestArgs = () => ({ userId: Schema.String });
+const UserArgs = () => ({ userId: Schema.String });
 
 export default GroupSpec.make()
+    .addFunction(FunctionSpec.internalQuery({ name: "isDeleting", args: UserArgs, returns: () => Schema.Boolean }))
     .addFunction(
         FunctionSpec.publicMutation({
             name: "prepare",
@@ -22,7 +23,7 @@ export default GroupSpec.make()
     .addFunction(
         FunctionSpec.internalMutation({
             name: "prepareForGuest",
-            args: GuestArgs,
+            args: UserArgs,
             returns: () =>
                 Schema.NullOr(
                     Schema.Struct({ phase: accountDeletionJobs.Fields.fields.phase, resumeSecret: Schema.String })
@@ -32,7 +33,7 @@ export default GroupSpec.make()
     .addFunction(
         FunctionSpec.internalAction({
             name: "startForGuest",
-            args: GuestArgs,
+            args: UserArgs,
             returns: () => Schema.Struct({ deleted: Schema.Boolean }),
         })
     )
@@ -68,7 +69,13 @@ export default GroupSpec.make()
             returns: () => Schema.NullOr(DeletionStatus),
         })
     )
-    .addFunction(FunctionSpec.internalQuery({ name: "resumeUserId", args: ResumeArgs, returns: () => Schema.String }))
+    .addFunction(
+        FunctionSpec.internalQuery({
+            name: "resumeUserId",
+            args: ResumeArgs,
+            returns: () => Schema.NullOr(Schema.String),
+        })
+    )
     .addFunction(
         FunctionSpec.internalAction({
             name: "revokeProviderToken",
