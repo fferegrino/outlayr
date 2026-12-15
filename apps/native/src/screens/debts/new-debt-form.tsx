@@ -321,6 +321,7 @@ export function useNewDebtForm({ onDirtyChange, onDone, personId, pushed, verb: 
                 dueDate: debt.targetDate,
                 language,
                 name: debt.account.name,
+                zone,
             }),
         });
     };
