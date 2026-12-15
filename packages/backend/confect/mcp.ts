@@ -1,17 +1,21 @@
 import { SchemaToValidator } from "@confect/core";
 import { McpServer, tool } from "@convex-dev/mcp";
+import type { ToolCtx } from "@convex-dev/mcp";
 import type { Auth } from "convex/server";
-import { ConvexError } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import * as Schema from "effect/Schema";
 
 import { components, internal } from "../convex/_generated/api";
+import { action, internalAction } from "../convex/_generated/server";
 import type { ActionCtx, MutationCtx, QueryCtx } from "../convex/_generated/server";
+import { randomSecret } from "./accountDeletion";
 import { optionalUserId } from "./lib/auth";
 import { mcpConsentUrl } from "./lib/config";
 import { withAnalytics } from "./lib/mcpAnalytics";
 import { statesLedgerDay } from "./lib/mcpLedgerDay";
 import { writesNeedPro } from "./lib/mcpProGate";
 import { runEdge, runEdgeSync } from "./lib/runEdge";
+import { sha256Hex } from "./lib/sha256Hex";
 import { DeleteEntryInput, DeletedEntry, LogEntryInput, LoggedEntry, Tags, UpdateEntryInput } from "./mcpEntries";
 import {
     AccountBalances,
@@ -77,7 +81,14 @@ function hasRunQuery(ctx: { auth: Auth }): ctx is ActionCtx | MutationCtx | Quer
     return "runQuery" in ctx;
 }
 
-export const mcp: McpServer = new McpServer(components.mcp, {
+class AccountMcpServer extends McpServer {
+    override async authenticate(ctx: ToolCtx, request: Request) {
+        const user = await super.authenticate(ctx, request);
+        return user && (await ctx.runQuery(internal.accountDeletion.isLive, { userId: user.userId })) ? user : null;
+    }
+}
+
+export const mcp: McpServer = new AccountMcpServer(components.mcp, {
     consentUrl: runEdgeSync(mcpConsentUrl),
     instructions:
         "Read the signed-in user's Outlayr ledger, and, with permission, log, change or delete entries or manage categories, budgets, goals, and merchant rules. Amounts are in each entry's own currency unless a tool says main currency. Everything reflects what the user's devices last synced. Tools that read or take dates start their result with today's date and the ledger's time zone; every date is a day in that zone. Reading is free. Every tool that changes the ledger needs Outlayr Pro, a paid plan, except remove_merchant_rule; when a tool says the account is on the free plan, tell the user they need Pro and where to upgrade instead of retrying.",
@@ -461,8 +472,50 @@ export const mcp: McpServer = new McpServer(components.mcp, {
     version: SERVER.version,
 });
 
-export const { authorize, createApiKey, findAuthRequest, getAuthRequest, listConnections, revokeConnection } = mcp.api({
+export const { authorize, findAuthRequest, getAuthRequest, listConnections, revokeConnection } = mcp.api({
     getUserId: async (ctx) => (hasRunQuery(ctx) ? await runEdge(optionalUserId(ctx)) : null),
 });
 
-export const { createApiKeyForUser } = mcp.internalApi();
+// The component's actions return the secret immediately after minting, even if deletion finished in between.
+async function mintApiKey(ctx: ActionCtx, userId: string, name: string, requestedScopes?: string[]) {
+    const available = Object.keys(mcp.options.scopes ?? {});
+    const scopes = requestedScopes ?? available;
+    if (scopes.some((scope) => !available.includes(scope))) {
+        throw new ConvexError("Unknown scope");
+    }
+    const apiKey = `mcp_sk_${randomSecret()}`;
+    const url = mcp.resource;
+    const id = await ctx.runMutation(components.mcp.grants.createApiKey, {
+        userId,
+        name: name.trim().slice(0, 100) || "API key",
+        scopes,
+        resource: url,
+        hash: await runEdge(sha256Hex(apiKey)),
+    });
+    if (!(await ctx.runQuery(internal.accountDeletion.isLive, { userId }))) {
+        await ctx.runMutation(components.mcp.grants.revoke, { grantId: id, userId });
+        throw new ConvexError("Not signed in");
+    }
+    return { id, apiKey, url };
+}
+
+const keyScopes = v.optional(v.array(v.string()));
+const keyResult = v.object({ id: v.string(), apiKey: v.string(), url: v.string() });
+
+export const createApiKey = action({
+    args: { name: v.string(), scopes: keyScopes },
+    returns: keyResult,
+    handler: async (ctx, { name, scopes }) => {
+        const userId = await runEdge(optionalUserId(ctx));
+        if (!userId) {
+            throw new ConvexError("Not signed in");
+        }
+        return mintApiKey(ctx, userId, name, scopes);
+    },
+});
+
+export const createApiKeyForUser = internalAction({
+    args: { userId: v.string(), name: v.optional(v.string()), scopes: keyScopes },
+    returns: keyResult,
+    handler: (ctx, { userId, name, scopes }) => mintApiKey(ctx, userId, name ?? "CLI key", scopes),
+});

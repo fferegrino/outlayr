@@ -13,6 +13,7 @@ import spec from "./billing.spec";
 import { sessionUser } from "./lib/authUser";
 import { revenueCatSecretKey, siteUrl } from "./lib/config";
 import { outboundHttp } from "./lib/http";
+import { afterUpstreamWrite } from "./lib/lateWrites";
 import { zoneOffset } from "./mcpLedger.impl";
 import type { ProTerm } from "./proTerm";
 import { decodeProSubscriber, proTermOf } from "./proTerm";
@@ -219,7 +220,7 @@ const openPortal = FunctionImpl.make(
                       customerId,
                       yield* siteUrl,
                       flow === "upgrade" ? { country: country ?? null } : null
-                  );
+                  ).pipe(afterUpstreamWrite(user.id));
         },
         Effect.provide(outboundHttp),
         Effect.catchTags({

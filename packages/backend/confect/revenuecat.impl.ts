@@ -25,6 +25,7 @@ import { setPlanCheck, sharesAnalytics } from "./lib/analyticsSharing";
 import { optionalBillingId } from "./lib/auth";
 import { revenueCatSecretKey } from "./lib/config";
 import { outboundHttp } from "./lib/http";
+import { afterUpstreamWrite, unsettled } from "./lib/lateWrites";
 import { capturePostHogEvent } from "./lib/posthog";
 import { liveUser, refuseWhileDeleting } from "./lib/syncGuards";
 import { planEventBody, planProperties } from "./proAnalytics";
@@ -154,6 +155,9 @@ const reportPlan = FunctionImpl.make(
             { distinct_id: appUserId, event: "$set", properties: planEventBody(report) },
             PLAN_CAPTURE_TIMEOUT
         ).pipe(
+            afterUpstreamWrite(appUserId, (sent: Option.Option<{ readonly status: number }>) =>
+                Option.exists(sent, unsettled)
+            ),
             Effect.provide(outboundHttp),
             Effect.flatMap(
                 Option.match({
