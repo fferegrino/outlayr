@@ -27,7 +27,7 @@ import type { PendingDeleteRow } from "@/data/card-fees-core";
 import { useCategoryMeta } from "@/data/categories";
 import { useLogOverviewIn } from "@/data/debts";
 import { useFavouriteCurrencies } from "@/data/favourite-currencies";
-import { usePendingCuotas, usePendingPurchaseRows } from "@/data/installment-reads";
+import { usePendingPurchaseRows, usePendingRowDelete } from "@/data/installment-reads";
 import { useLedgerZone } from "@/data/ledger-zone";
 import { useFilteredTransactions, useUpcomingTransactions } from "@/data/log-filtered";
 import {
@@ -73,9 +73,9 @@ import type { TransferLogRow } from "@/domain/transfer-log-rows";
 import { useAiGate } from "@/hooks/use-ai-gate";
 import { useReviewAsk } from "@/hooks/use-review-ask";
 import { useLanguage, useTranslation } from "@/i18n/context";
+import { shareDayCard } from "@/lib/day-card-share";
 import { isPad } from "@/lib/is-pad";
 import { posthog } from "@/lib/posthog";
-import { useDayCardShare } from "@/lib/use-day-card-share";
 import { useTransactionRowActions } from "@/lib/use-transaction-row-actions";
 import { useScreenSize, useTablet, useWideScreen } from "@/navigation/screen-frame";
 import { selectedOrFirst } from "@/navigation/wide-split";
@@ -511,13 +511,11 @@ export function Log() {
         produced: insights.perCurrency.map((figures) => figures.currencyCode),
     });
     const sparkline = useSparkline(db, nowMs, logViewLineGraph, headMeasure, period, currency, rates, zone);
-    const pendingPurchase = usePendingPurchaseRows(db, useDeferredDelete("purchase").pendingId);
+    const pendingPurchase = usePendingPurchaseRows(db);
     const transferIds = new Set(transferRows.map((transfer) => transfer.id));
-    const { pendingId, requestDelete } = useDeferredDelete("row");
-    const pendingCuotas = usePendingCuotas(db, pendingId);
+    const { pendingCuotas, pendingId, requestDelete } = usePendingRowDelete(db);
     const openRowActions = useTransactionRowActions(nowMs, requestDelete);
     const cardOptions = { currency, showCents, swapTimeLabel, use24Hour, zone };
-    const shareDay = useDayCardShare(cardOptions);
     const isPending = (row: PendingDeleteRow) =>
         goesWithPendingDelete(row, pendingId, pendingCuotas) || pendingPurchase.has(row.id);
     // Filtered like the day sections, or a deleted future row lingers under the undo toast.
@@ -805,7 +803,7 @@ export function Log() {
                     first={section.first}
                     plain
                     label={monthly ? formatMonthTitle(section.day, language, zone) : undefined}
-                    onShare={monthly ? undefined : () => shareDay(section)}
+                    onShare={monthly ? undefined : () => shareDayCard(section, cardOptions)}
                 />
             )}
             renderItem={({ item }) => (
