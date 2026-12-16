@@ -1,0 +1,26 @@
+default USD, unread rows 0, removed 0, reminders 0
+account a1: VES guess VES
+  Cuenta 1 VES stored - opening -
+account a2: USD guess USD
+  Cuenta 2 USD stored - opening -
+category c1: expense Comisión parent -
+category c2: expense Alimentación parent -
+category c3: expense Transferencia parent -
+category c4: income Salario parent -
+category c5: expense Otros Gastos parent -
+entry 2026-12-03 expense VES a1 c1
+  -7 VES account 7 default - ""
+entry 2026-12-03 expense VES a1 c2
+  -201 VES account 201 default - ""
+entry 2026-12-03 expense VES a1 c1
+  -20 VES account 20 default - ""
+entry 2026-12-03 expense VES a1 c2
+  -201 VES account 201 default - ""
+entry 2026-12-03 expense USD a2 c3
+  -201 USD account 201 default - ""
+entry 2026-12-03 income USD a2 c4
+  +201 USD account 201 default - ""
+entry 2026-12-03 expense USD a2 c2
+  -40 USD account 40 default - ""
+entry 2026-12-03 expense USD a2 c5
+  -34 USD account 34 default - ""
