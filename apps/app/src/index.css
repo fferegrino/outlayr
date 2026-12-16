@@ -1254,6 +1254,40 @@ div:has(> .app-sheet-phone[data-swipe-direction="down"]) {
     background-color: var(--color-app-hover);
 }
 
+/*
+ * With an entry open beside the list, the other rows recede to text that still reads at 4.5:1;
+ * marks keep their colors and fade by opacity. Hover and keyboard focus bring a row back.
+ */
+@media (width >= 80rem) and (not (prefers-contrast: more)) and (not (forced-colors: active)) {
+    .app-tx-row :is(span, button),
+    .app-tx-day span {
+        transition:
+            color var(--duration-app-dissolve) var(--ease-app-dissolve),
+            opacity var(--duration-app-dissolve) var(--ease-app-dissolve);
+    }
+
+    /* Zero specificity keeps the entering rows' starting style in charge. */
+    :where([data-quiet]) {
+        --tx-ink: var(--color-app-ink);
+        --tx-income: var(--color-app-income);
+        --tx-muted: var(--color-app-muted);
+    }
+
+    :where([data-quiet]) :where(.app-tx-row[data-state="rest"]:not(:hover, :has(:focus-visible)), .app-tx-day) {
+        --color-app-ink: var(--color-app-recede);
+        --color-app-income: var(--color-app-recede);
+        --color-app-muted: var(--color-app-recede-muted);
+        --color-app-warn: var(--color-app-recede-muted);
+    }
+
+    :where([data-quiet] .app-tx-row[data-state="rest"]:not(:hover, :has(:focus-visible)) [data-mark]) {
+        --color-app-ink: var(--tx-ink);
+        --color-app-income: var(--tx-income);
+        --color-app-muted: var(--tx-muted);
+        opacity: var(--opacity-app-quiet);
+    }
+}
+
 .app-tx-row[data-state="selected"],
 .app-tx-row[data-state="picked"] {
     background-color: var(--color-app-fill);
@@ -1324,6 +1358,8 @@ div:has(> .app-sheet-phone[data-swipe-direction="down"]) {
 
 @media (prefers-reduced-motion: reduce) {
     .app-tx-row,
+    .app-tx-row :is(span, button),
+    .app-tx-day span,
     [data-rows-enter] .app-tx-row,
     .app-tx-detail .app-step-in[data-step],
     .app-tx-pane .app-step-in[data-step],
