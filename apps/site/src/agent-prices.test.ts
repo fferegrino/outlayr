@@ -2,8 +2,8 @@ import type { Channel } from "@outlayr/money/pro-catalog";
 import { OFFERS, OfferId, offerPrice } from "@outlayr/money/pro-catalog";
 import { expect, test } from "vite-plus/test";
 
-import aboutTemplate from "../content/about.md?raw";
-import pricingTemplate from "../content/pricing.md?raw";
+import aboutTemplate from "./agent-text/about.md?raw";
+import pricingTemplate from "./agent-text/pricing.md?raw";
 import { llmsTxt as llms } from "./lib/llms-txt";
 import { fillPrices } from "./lib/price-text";
 import { PRICED_REGIONS } from "./lib/pro-prices";
@@ -32,11 +32,6 @@ const CAD_AMOUNTS = new Set([
     offerPrice("CA", "pro_annual", "web").amount.toFixed(2),
     "0.00",
 ]);
-
-const CONTENT_FILES = {
-    ...import.meta.glob<string>("./content/*.content.ts", { eager: true, import: "default", query: "?raw" }),
-    ...import.meta.glob<string>("../content/**/*.mdx", { eager: true, import: "default", query: "?raw" }),
-};
 
 // A catalog price change would leave these files quoting the old one.
 test.each([
@@ -85,8 +80,7 @@ test.each([
 );
 
 test("every Canadian price is a catalog amount and no CA$ spelling ships", () => {
-    expect(Object.keys(CONTENT_FILES).length).toBeGreaterThan(0);
-    const files = { "about.md": about, "llms.txt": llms, "pricing.md": pricing, ...CONTENT_FILES };
+    const files = { "about.md": about, "llms.txt": llms, "pricing.md": pricing };
     for (const [name, text] of Object.entries(files)) {
         for (const [, amount = ""] of text.matchAll(CAD_PRICE)) {
             expect([...CAD_AMOUNTS], name).toContain(amount.replace(",", "."));

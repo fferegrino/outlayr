@@ -59,9 +59,10 @@ function refresh(): Promise<StoreRating | null> {
 }
 
 /** The last rating read, while a stale one refreshes behind the page. */
-export function getStoreRating(): StoreRating | null {
+export function getStoreRating(context: Pick<ExecutionContext, "waitUntil">): StoreRating | null {
     if (!cached || cached.expires <= Date.now()) {
-        void refresh();
+        // Workers cancel unawaited work once the response is sent.
+        context.waitUntil(refresh());
     }
     return cached?.value ?? null;
 }
