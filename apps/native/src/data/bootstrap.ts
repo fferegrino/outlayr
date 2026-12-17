@@ -47,7 +47,7 @@ export const bootstrapLocalData = Effect.fn("Bootstrap.bootstrapLocalData")(func
     yield* transaction(
         db,
         Effect.gen(function* write() {
-            yield* Meta.set(db, "currency", DEFAULT_CURRENCY);
+            yield* Meta.seed(db, "currency", DEFAULT_CURRENCY);
             yield* Meta.set(db, "favouriteCurrencies", favourites);
             if (replicaFor === undefined) {
                 yield* seedCategories(db, resolveLanguage(locale?.languageTag));
