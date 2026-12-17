@@ -10,6 +10,7 @@ import { setCurrency } from "@/data/settings-core";
 import type { Database } from "@/db/client";
 import type { MoneyGoal } from "@/domain/money-goal";
 import type { AccountPick } from "@/domain/onboarding-accounts";
+import type { OnboardingArm } from "@/domain/onboarding-arm";
 import { armChosenReminder, askForReminder, settleChosenReminder } from "@/lib/chosen-reminder";
 import { fetchMerchantImage } from "@/lib/logo-fetch";
 import { trackOnboarding } from "@/lib/onboarding-events";
@@ -24,8 +25,7 @@ import type { EntryDraft } from "./entry-commit";
 
 const recordFirstEntrySaved = Effect.fn("Onboarding.recordFirstEntrySaved")(function* recordFirstEntrySaved(
     db: Database,
-    method: "manual" | "scan",
-    source: "onboarding" | "form"
+    source: "onboarding" | "form" | "voice" | "scan"
 ) {
     const now = yield* DateTime.nowAsDate;
     yield* Effect.all([
@@ -33,7 +33,8 @@ const recordFirstEntrySaved = Effect.fn("Onboarding.recordFirstEntrySaved")(func
         Meta.set(db, "secondEntryNudgeArmedAt", 0),
     ]).pipe(Effect.catchCause((cause) => Effect.logError("Marking the second-entry nudge failed", cause)));
     rememberAttempt("entry");
-    if (source === "onboarding") {
+    if (source !== "form") {
+        const method = source === "onboarding" ? "manual" : source;
         prepareShortcut();
         posthog?.capture("onboarding_first_entry", { outcome: "saved", method });
     }
@@ -43,7 +44,7 @@ export const saveFirstEntryCommand = createRuntimeCommand(appRuntime, {
     execute: Effect.fn("Onboarding.saveFirstEntry")(function* saveFirstEntry(input: {
         db: Database;
         draft: Omit<EntryDraft, "date">;
-        source: "onboarding" | "form";
+        source: "onboarding" | "form" | "voice";
     }) {
         const now = yield* DateTime.nowAsDate;
         const outcome = yield* commitEntry({
@@ -54,14 +55,14 @@ export const saveFirstEntryCommand = createRuntimeCommand(appRuntime, {
         if (outcome.kind === "failed") {
             return false;
         }
-        yield* recordFirstEntrySaved(input.db, "manual", input.source);
+        yield* recordFirstEntrySaved(input.db, input.source);
         return true;
     }),
     label: "onboarding:save-first-entry",
 });
 
 export const saveScanFirstEntryCommand = createRuntimeCommand(appRuntime, {
-    execute: (db: Database) => recordFirstEntrySaved(db, "scan", "onboarding"),
+    execute: (db: Database) => recordFirstEntrySaved(db, "scan"),
     label: "onboarding:save-scan-entry",
 });
 
@@ -152,6 +153,16 @@ export const saveOnboardingPlanCommand = createRuntimeCommand(appRuntime, {
 export const askForReminderCommand = createRuntimeCommand(appRuntime, {
     execute: () => askForReminder(),
     label: "onboarding:ask-for-reminder",
+});
+
+export const setOnboardingArmCommand = createRuntimeCommand(appRuntime, {
+    execute: Effect.fn("Onboarding.setOnboardingArm")(function* setOnboardingArm(input: {
+        arm: OnboardingArm;
+        db: Database;
+    }) {
+        yield* Meta.set(input.db, "onboardingArm", input.arm);
+    }),
+    label: "onboarding:set-arm",
 });
 
 export const setMoneyGoalCommand = createRuntimeCommand(appRuntime, {

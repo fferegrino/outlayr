@@ -27,6 +27,7 @@ import {
 import { DEFAULT_CURRENCY } from "@/domain/money";
 import { MoneyGoal } from "@/domain/money-goal";
 import { AccountPick } from "@/domain/onboarding-accounts";
+import { OnboardingArm } from "@/domain/onboarding-arm";
 import { SyncLimit } from "@/domain/sync-limit";
 import { firstLocale } from "@/i18n/device-language";
 import { DEFAULT_ACCENT_VALUE } from "@/lib/accent-options";
@@ -55,6 +56,9 @@ type DefaultsFit<R> = {
 };
 
 const defineMeta = <const R extends Readonly<Record<string, MetaEntry>>>(registry: R & DefaultsFit<R>): R => registry;
+
+const TIP_NAMES = Schema.Literals(["voice", "autolog", "balance_check"]);
+export type LogTip = typeof TIP_NAMES.Type;
 
 /** Keys a person chooses, not app bookkeeping. `walletCards` maps each Apple Pay card to an account. */
 const SETTINGS = defineMeta({
@@ -174,6 +178,10 @@ const BOOKKEEPING = defineMeta({
     notificationTexts: { elements: NotificationText, scope: "device" },
     paywallSeen: { default: false, schema: BoolText, scope: "device" },
     // `firstLaunch` cannot stand in: bootstrap writes it before any screen exists.
+    // Unset for installs that finished the first run before the experiment, so its extras never reach them.
+    onboardingArm: { default: null, schema: OnboardingArm, scope: "device" },
+    proTutorialDue: { default: false, schema: BoolText, scope: "device" },
+    proTutorialSeen: { default: false, schema: BoolText, scope: "device" },
     onboardingComplete: { default: false, schema: BoolText, scope: "device" },
     onboardingGateMigrated: { default: false, schema: BoolText, scope: "device" },
     // Accounts picked in onboarding past the free caps; Pro bought on the onboarding offer creates them.
@@ -206,6 +214,10 @@ const BOOKKEEPING = defineMeta({
     syncedAt: { default: null, schema: NumberText, scope: "device" },
     timeZone: { default: null, schema: Schema.String, scope: "synced" },
     timeZoneMirrored: { default: null, schema: Schema.String, scope: "device" },
+    tipsDone: { elements: TIP_NAMES, scope: "device" },
+    tipsFirstDictated: { default: false, schema: BoolText, scope: "device" },
+    // Epoch ms of the first hand-saved entry, which starts the three daily Log tips.
+    tipsStartedAt: { default: 0, schema: NumberText, scope: "device" },
     travelZoneDismissed: { default: null, schema: Schema.String, scope: "device" },
     // Epoch ms, mirrored from the App Group on foreground.
     walletLastRunAt: { default: null, schema: NumberText, scope: "device" },

@@ -1,0 +1,48 @@
+import * as Schema from "effect/Schema";
+import { useState } from "react";
+
+import { useDatabase } from "@/contexts/local-data-context";
+import { useMeta } from "@/data/app-meta";
+import { OnboardingArm } from "@/domain/onboarding-arm";
+import { useWhen } from "@/lib/lifecycle";
+import { chooseOnboardingArm } from "@/lib/onboarding-arm";
+import { SILENT } from "@/state/atom-command";
+import { setOnboardingArmCommand } from "@/state/onboarding-commands";
+import { useAtomAction } from "@/state/use-atom-action";
+
+const isArm = Schema.is(OnboardingArm);
+
+/**
+ * The first-run entry decides the arm once and stores it, so a relaunch mid-flow keeps the same screens.
+ * Null while the first launch waits for its flags.
+ */
+export function useChosenOnboardingArm(forced?: string): OnboardingArm | null {
+    const db = useDatabase();
+    const stored = useMeta(db, "onboardingArm");
+    const [unsaved, setUnsaved] = useState(false);
+    // The later screens read the stored arm, so an arm that can't be stored runs the current flow, which needs none.
+    const save = useAtomAction(setOnboardingArmCommand, { onFailure: () => setUnsaved(true) }, SILENT);
+    // Dev builds take `?arm=` so a device replay can reach either arm without the live flag.
+    const override = __DEV__ && isArm(forced) ? forced : null;
+    useWhen(override !== null && override !== stored, () => {
+        if (override !== null) {
+            save({ arm: override, db });
+        }
+        return undefined;
+    });
+    useWhen(stored === null && override === null, () => {
+        const controller = new AbortController();
+        void chooseOnboardingArm(controller.signal).then(({ arm }) => {
+            if (!controller.signal.aborted) {
+                save({ arm, db });
+            }
+        });
+        return () => controller.abort();
+    });
+    return stored ?? (unsaved ? "current" : null);
+}
+
+/** Only installs the short arm enrolled get its extras; anyone onboarded before the experiment reads null. */
+export function useShortOnboarding(): boolean {
+    return useMeta(useDatabase(), "onboardingArm") === "short";
+}
