@@ -2,7 +2,7 @@ import AlertCircleIcon from "@hugeicons/core-free-icons/AlertCircleIcon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { api } from "@outlayr/backend/convex/_generated/api";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useLoaderData, useMatch, useSearch } from "@tanstack/react-router";
+import { Link, useLoaderData, useMatch, useNavigate, useRouter, useSearch } from "@tanstack/react-router";
 import { useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useIntlayer } from "react-intlayer";
@@ -11,14 +11,22 @@ import { toast } from "sonner";
 import { BuyPanel } from "@/components/dashboard/paywall/buy-panel";
 import { Button } from "@/components/ui/button";
 import { StaleLine } from "@/components/ui/load-error";
+import { RecoveryMessage, RecoveryStatus, useQueryRecovery, useRecovery } from "@/components/ui/recovery";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { limitsQuery, planQuery } from "@/lib/account-state";
-import { CHECKOUT_CONFIRMED, HELD_STATES } from "@/lib/billing";
+import {
+    CHECKOUT_CONFIRMED,
+    confirmationOptions,
+    HELD_STATES,
+    purchaseMutationKey,
+    usePurchaseBusy,
+} from "@/lib/billing";
 import { convexClient } from "@/lib/convex";
 import { FREE_LIMITS } from "@/lib/free-limits";
 import { useLedgerBooks } from "@/lib/ledger-db";
 import type { PaywallTrigger } from "@/lib/paywall-trigger";
+import { isRecoveryError } from "@/lib/recovery";
 import { cn } from "@/lib/utils";
 
 import { ConfirmCancel } from "./confirm-cancel";
@@ -112,9 +120,17 @@ function PersonalUsage() {
 function RestoreNowButton({ label, onRestored }: { label?: ReactNode; onRestored?: () => void }) {
     const copy = useIntlayer("plan");
     const client = useQueryClient();
+    const recovery = useRecovery();
+    const purchaseBusy = usePurchaseBusy();
     const restore = useMutation({
+        mutationKey: purchaseMutationKey,
         mutationFn: () => convexClient().action(api.billing.restore, {}),
-        onError: () => toast.error(copy.failed.value),
+        onError: (error) => {
+            if (!recovery.fail(error)) {
+                toast.error(copy.failed.value);
+            }
+        },
+        onMutate: () => recovery.clear(),
         onSuccess: async (answer) => {
             if (answer === "restored") {
                 toast.success(copy.restored.value);
@@ -133,17 +149,24 @@ function RestoreNowButton({ label, onRestored }: { label?: ReactNode; onRestored
         },
     });
     return (
-        <Button
-            aria-busy={restore.isPending}
-            data-setting-control=""
-            disabled={restore.isPending}
-            onClick={() => restore.mutate()}
-            size="sm"
-            type="button"
-            variant="outline"
-        >
-            {restore.isPending ? copy.restoring : (label ?? copy.restore)}
-        </Button>
+        <>
+            <Button
+                aria-busy={restore.isPending}
+                data-setting-control=""
+                disabled={purchaseBusy || restore.isPending || recovery.blocked}
+                onClick={() => restore.mutate()}
+                size="sm"
+                type="button"
+                variant="outline"
+            >
+                {restore.isPending ? copy.restoring : (label ?? copy.restore)}
+            </Button>
+            <RecoveryStatus
+                failure={recovery.failure}
+                onRetry={purchaseBusy ? undefined : () => restore.mutate()}
+                provider="billing"
+            />
+        </>
     );
 }
 
@@ -153,12 +176,17 @@ function Payments({ plan }: { plan: Held }) {
     const { date, money } = useFormat();
     const client = useQueryClient();
     const [restoreOutcome, setRestoreOutcome] = useState<"failed" | "nothing" | null>(null);
+    const restoreRecovery = useRecovery();
     const restore = useMutation({
         mutationFn: () => convexClient().action(api.billing.restore, {}),
-        onError: () => {
+        onError: (error) => {
+            if (restoreRecovery.fail(error)) {
+                return;
+            }
             setRestoreOutcome("failed");
             toast.error(copy.failed.value);
         },
+        onMutate: () => restoreRecovery.clear(),
         onSuccess: async (answer) => {
             if (answer === "failed") {
                 setRestoreOutcome("failed");
@@ -190,21 +218,25 @@ function Payments({ plan }: { plan: Held }) {
     } else if (restoreOutcome === "failed") {
         restoreMessage = paywall.restoreFailed;
     }
+    const restoreBlocked = restoring || restoreRecovery.blocked;
     return (
         <SettingsSection field={SETTING_FIELD_IDS.planPayments} title={copy.payments}>
             {plan.payments.length === 0 ? (
                 <div className="flex flex-col items-center gap-3 py-6 text-center">
                     <p className="text-app-body text-app-ink font-medium">{copy.noPayments}</p>
-                    <button
-                        className="text-app-label text-app-ink focus-visible:ring-app-tint/25 rounded-app-xs font-medium outline-none hover:underline focus-visible:ring-2 disabled:pointer-events-none disabled:opacity-50"
-                        data-setting-control=""
-                        data-setting-field={SETTING_FIELD_IDS.planRestore}
-                        disabled={restoring}
-                        onClick={startRestore}
-                        type="button"
-                    >
-                        {restoring ? copy.restoring : paywall.restore}
-                    </button>
+                    <span className="flex flex-wrap items-center justify-center gap-2">
+                        <button
+                            className="text-app-label text-app-ink focus-visible:ring-app-tint/25 rounded-app-xs font-medium outline-none hover:underline focus-visible:ring-2 disabled:pointer-events-none disabled:opacity-50"
+                            data-setting-control=""
+                            data-setting-field={SETTING_FIELD_IDS.planRestore}
+                            disabled={restoreBlocked}
+                            onClick={startRestore}
+                            type="button"
+                        >
+                            {restoring ? copy.restoring : paywall.restore}
+                        </button>
+                        <RecoveryStatus failure={restoreRecovery.failure} onRetry={startRestore} provider="billing" />
+                    </span>
                     {restoreMessage ? (
                         <output className="text-app-label text-destructive block">{restoreMessage}</output>
                     ) : null}
@@ -234,11 +266,14 @@ function Payments({ plan }: { plan: Held }) {
                     {restorable ? (
                         <div className="border-app-rule flex flex-wrap items-center gap-3 border-t py-3">
                             <span className="text-app-muted text-app-label mr-auto">{copy.lostAccess}</span>
-                            <span data-setting-field={SETTING_FIELD_IDS.planRestore}>
+                            <span
+                                className="flex flex-wrap items-center gap-2"
+                                data-setting-field={SETTING_FIELD_IDS.planRestore}
+                            >
                                 <Button
                                     aria-busy={restoring}
                                     data-setting-control=""
-                                    disabled={restoring}
+                                    disabled={restoreBlocked}
                                     onClick={startRestore}
                                     size="sm"
                                     type="button"
@@ -246,6 +281,11 @@ function Payments({ plan }: { plan: Held }) {
                                 >
                                     {restoring ? copy.restoring : copy.restore}
                                 </Button>
+                                <RecoveryStatus
+                                    failure={restoreRecovery.failure}
+                                    onRetry={startRestore}
+                                    provider="billing"
+                                />
                             </span>
                         </div>
                     ) : null}
@@ -291,17 +331,24 @@ function BankSyncAddOn({ addOn }: { addOn: NonNullable<Held["addOn"]> }) {
                         {copy.store[store].open}
                     </Button>
                 ) : (
-                    <Button
-                        aria-busy={portal.isPending}
-                        data-setting-control=""
-                        disabled={portal.isPending}
-                        onClick={() => portal.mutate()}
-                        size="sm"
-                        type="button"
-                        variant="outline"
-                    >
-                        {portal.isPending ? copy.opening : copy.manageBilling}
-                    </Button>
+                    <span className="flex flex-wrap items-center justify-end gap-2">
+                        <RecoveryStatus
+                            failure={portal.recovery.failure}
+                            onRetry={() => portal.mutate()}
+                            provider="Stripe"
+                        />
+                        <Button
+                            aria-busy={portal.isPending}
+                            data-setting-control=""
+                            disabled={portal.isPending || portal.recovery.blocked}
+                            onClick={() => portal.mutate()}
+                            size="sm"
+                            type="button"
+                            variant="outline"
+                        >
+                            {portal.isPending ? copy.opening : copy.manageBilling}
+                        </Button>
+                    </span>
                 )
             }
             field={SETTING_FIELD_IDS.planBankSync}
@@ -318,7 +365,9 @@ function BankSyncAddOn({ addOn }: { addOn: NonNullable<Held["addOn"]> }) {
             <SettingRow label={copy.billedBy}>
                 <span className="text-app-body">{billedBy}</span>
             </SettingRow>
-            {portal.isError ? <PortalFailure onRetry={() => portal.mutate()} retrying={portal.isPending} /> : null}
+            {portal.isError && !isRecoveryError(portal.error) && portal.recovery.failure === null ? (
+                <PortalFailure onRetry={() => portal.mutate()} retrying={portal.isPending} />
+            ) : null}
         </SettingsSection>
     );
 }
@@ -364,10 +413,11 @@ function BankSyncSection({ plan }: { plan: Held }) {
     return (
         <SettingsSection field={SETTING_FIELD_IDS.planBankSync} title={copy.bankSync.title}>
             <SettingRow hint={copy.bankSync.addBody} label={copy.bankSync.add}>
+                <RecoveryStatus failure={portal.recovery.failure} onRetry={() => portal.mutate()} provider="Stripe" />
                 <Button
                     aria-busy={portal.isPending}
                     data-setting-control=""
-                    disabled={portal.isPending}
+                    disabled={portal.isPending || portal.recovery.blocked}
                     onClick={() => portal.mutate()}
                     size="sm"
                     type="button"
@@ -376,7 +426,9 @@ function BankSyncSection({ plan }: { plan: Held }) {
                     {portal.isPending ? copy.opening : paywall.ctaSwitch}
                 </Button>
             </SettingRow>
-            {portal.isError ? <PortalFailure onRetry={() => portal.mutate()} retrying={portal.isPending} /> : null}
+            {portal.isError && !isRecoveryError(portal.error) && portal.recovery.failure === null ? (
+                <PortalFailure onRetry={() => portal.mutate()} retrying={portal.isPending} />
+            ) : null}
         </SettingsSection>
     );
 }
@@ -406,19 +458,30 @@ function PlanLoading({ reason }: { reason?: PaywallTrigger }) {
     );
 }
 
-function PlanFailure({ onRetry, retrying }: { onRetry: () => void; retrying: boolean }) {
+function PlanFailure({ error, onRetry, retrying }: { error: Error | null; onRetry: () => void; retrying: boolean }) {
     const copy = useIntlayer("plan");
     const paywall = useIntlayer("paywall");
     const settings = useIntlayer("dashboard-settings");
+    const recovery = useQueryRecovery(error);
     return (
         <div className={PAGE}>
             <SectionHead title={settings.sections.plan} />
             <SettingsSection title={paywall.yourPlan}>
-                <SettingRow label={copy.couldNotLoad}>
+                <SettingRow
+                    label={
+                        recovery.failure ? (
+                            <span className="text-app-muted">
+                                <RecoveryMessage failure={recovery.failure} provider="billing" />
+                            </span>
+                        ) : (
+                            copy.couldNotLoad
+                        )
+                    }
+                >
                     <Button
                         aria-busy={retrying}
                         data-setting-control=""
-                        disabled={retrying}
+                        disabled={retrying || recovery.limited}
                         onClick={onRetry}
                         size="sm"
                         type="button"
@@ -446,26 +509,30 @@ function NoticeLabel({ text }: { text: ReactNode }) {
     );
 }
 
-function EndedOffer({ reason }: { reason?: PaywallTrigger }) {
+function EndedOffer({ onRestored, reason }: { onRestored: () => void; reason?: PaywallTrigger }) {
     if (reason === undefined || reason === "unknown") {
-        return <BuyPanel />;
+        return <BuyPanel onRestored={onRestored} />;
     }
     return (
         <div className="grid min-w-0 items-start gap-6 @3xl:grid-cols-[minmax(0,1fr)_360px] @3xl:gap-8">
             <div className="min-w-0">
                 <UsageTable reason={reason} />
             </div>
-            <BuyPanel />
+            <BuyPanel onRestored={onRestored} />
         </div>
     );
 }
 
 function HeldPlan({
+    checkout,
+    clearCheckout,
     held,
     personal,
     reason,
     stale,
 }: {
+    checkout: ReactNode;
+    clearCheckout: () => void;
     held: Held;
     personal: boolean;
     reason?: PaywallTrigger;
@@ -482,12 +549,20 @@ function HeldPlan({
     let headerAction: ReactNode;
     if (held.state === "renews" && held.store === "stripe") {
         headerAction = (
-            <span data-setting-field={SETTING_FIELD_IDS.planBilling}>
+            <span
+                className="flex flex-wrap items-center justify-end gap-2"
+                data-setting-field={SETTING_FIELD_IDS.planBilling}
+            >
+                <RecoveryStatus
+                    failure={headPortal.recovery.failure}
+                    onRetry={() => headPortal.mutate()}
+                    provider="Stripe"
+                />
                 <Button
                     aria-busy={headPortal.isPending}
                     className="max-sm:h-11"
                     data-setting-control=""
-                    disabled={headPortal.isPending}
+                    disabled={headPortal.isPending || headPortal.recovery.blocked}
                     onClick={() => headPortal.mutate()}
                     size="sm"
                     type="button"
@@ -501,7 +576,9 @@ function HeldPlan({
     const showPayments = paymentsVisible(held);
     const showCancel = cancelVisible(held);
     const offersOnEnded = held.state === "ended" && (showOffer || reason !== undefined);
-    const endedOffer = offersOnEnded ? <EndedOffer reason={personal ? reason : undefined} /> : null;
+    const endedOffer = offersOnEnded ? (
+        <EndedOffer onRestored={clearCheckout} reason={personal ? reason : undefined} />
+    ) : null;
     let cancelExpires: number | null = null;
     if (held.state === "ends" || held.state === "trial" || held.state === "renews") {
         cancelExpires = held.expiresAtMs;
@@ -510,9 +587,16 @@ function HeldPlan({
         <div className={PAGE}>
             <SectionHead action={headerAction} title={settings.sections.plan} />
             {stale ? (
-                <StaleLine at={stale.at} error={stale.error} onRetry={stale.onRetry} retrying={stale.retrying} />
+                <StaleLine
+                    at={stale.at}
+                    error={stale.error}
+                    onRetry={stale.onRetry}
+                    provider="billing"
+                    retrying={stale.retrying}
+                />
             ) : null}
-            {headPortal.isError ? (
+            {checkout}
+            {headPortal.isError && !isRecoveryError(headPortal.error) && headPortal.recovery.failure === null ? (
                 <SettingRow label={<NoticeLabel text={copy.failed} />}>
                     <Button
                         aria-busy={headPortal.isPending}
@@ -587,6 +671,7 @@ function HeldPlan({
 
 export function Plan() {
     const { reason } = useSearch({ from: "/_account/_app/settings/plan" });
+    const checkout = usePlanCheckout();
     const plan = useQuery({ ...planQuery, refetchOnMount: "always" });
     const limitsResult = useQuery(limitsQuery);
     const loaded = useMatch({ from: "/_account/_app", select: (match) => match.loaderData, shouldThrow: false });
@@ -600,24 +685,24 @@ export function Plan() {
     const retrying = plan.isFetching || limitsResult.isFetching;
     if (planData === undefined) {
         if (plan.isError) {
-            return <PlanFailure onRetry={retry} retrying={retrying} />;
+            return <PlanFailure error={plan.error ?? limitsResult.error} onRetry={retry} retrying={retrying} />;
         }
         return <PlanLoading reason={reason} />;
     }
     if (planData === null) {
         if (limits === undefined || limits === null) {
             if (limits === null || limitsResult.isError) {
-                return <PlanFailure onRetry={retry} retrying={retrying} />;
+                return <PlanFailure error={plan.error ?? limitsResult.error} onRetry={retry} retrying={retrying} />;
             }
             return <PlanLoading reason={reason} />;
         }
         if (limits.pro) {
-            return <PlanFailure onRetry={retry} retrying={retrying} />;
+            return <PlanFailure error={plan.error ?? limitsResult.error} onRetry={retry} retrying={retrying} />;
         }
-        return <FreePlan personal={personal} reason={reason} />;
+        return <FreePlan checkout={checkout} personal={personal} reason={reason} />;
     }
     if (planData.state === "none" && limits !== undefined && limits !== null && !limits.pro) {
-        return <FreePlan personal={personal} reason={reason} />;
+        return <FreePlan checkout={checkout} personal={personal} reason={reason} />;
     }
     let staleError: Error | null = null;
     if (plan.isError) {
@@ -633,7 +718,16 @@ export function Plan() {
               retrying,
           }
         : null;
-    return <HeldPlan held={planData} personal={personal} reason={reason} stale={stale} />;
+    return (
+        <HeldPlan
+            checkout={checkout.status}
+            clearCheckout={checkout.clear}
+            held={planData}
+            personal={personal}
+            reason={reason}
+            stale={stale}
+        />
+    );
 }
 
 function CheckoutStatus({
@@ -644,6 +738,7 @@ function CheckoutStatus({
 }: {
     confirm: {
         data: "unlocked" | "unpaid" | "unconfirmed" | undefined;
+        error: Error | null;
         isError: boolean;
         isFetching: boolean;
         isPending: boolean;
@@ -654,12 +749,14 @@ function CheckoutStatus({
     planLoaded: boolean;
 }) {
     const paywall = useIntlayer("paywall");
+    const recovery = useQueryRecovery(confirm.error);
+    const purchaseBusy = usePurchaseBusy();
     if (checkout === undefined) {
         return null;
     }
     if (checkout === CHECKOUT_CONFIRMED) {
         return (
-            <SettingsSection title={paywall.proName}>
+            <SettingsSection title={paywall.checkoutTitle}>
                 <SettingRow label={<NoticeLabel text={paywall.didNotUnlock} />}>
                     <RestoreNowButton onRestored={onRestored} />
                 </SettingRow>
@@ -677,7 +774,7 @@ function CheckoutStatus({
     }
     if (confirm.data === "unpaid") {
         return (
-            <SettingsSection title={paywall.proName}>
+            <SettingsSection title={paywall.checkoutTitle}>
                 <SettingRow label={<NoticeLabel text={paywall.failed.title} />}>
                     <RestoreNowButton onRestored={onRestored} />
                 </SettingRow>
@@ -686,12 +783,17 @@ function CheckoutStatus({
     }
     if (confirm.isError || confirm.data === "unconfirmed" || (confirm.data === "unlocked" && !planLoaded)) {
         return (
-            <SettingsSection title={paywall.proName}>
-                <SettingRow label={<NoticeLabel text={paywall.notConfirmed} />}>
+            <SettingsSection title={paywall.checkoutTitle}>
+                <SettingRow
+                    hint={
+                        recovery.failure ? <RecoveryMessage failure={recovery.failure} provider="billing" /> : undefined
+                    }
+                    label={<NoticeLabel text={paywall.notConfirmed} />}
+                >
                     <Button
                         aria-busy={confirm.isFetching}
                         data-setting-control=""
-                        disabled={confirm.isFetching}
+                        disabled={purchaseBusy || confirm.isFetching || recovery.limited}
                         onClick={confirm.refetch}
                         size="sm"
                         type="button"
@@ -706,34 +808,72 @@ function CheckoutStatus({
     return null;
 }
 
-function FreePlan({ personal, reason }: { personal: boolean; reason?: PaywallTrigger }) {
-    const settings = useIntlayer("dashboard-settings");
-    const routeSearch = useSearch({
-        from: "/_account/_app",
-        select: (search) => ({ checkout: search.checkout }),
-    });
+/** Checkout from this page returns here with its session, so the page confirms it in place. */
+function usePlanCheckout() {
+    const { checkout } = useSearch({ from: "/_account/_app", select: (search) => ({ checkout: search.checkout }) });
     const client = useQueryClient();
+    const navigate = useNavigate();
+    const router = useRouter();
     const plan = useQuery(planQuery);
+    // Confirming is async, so the reader may have left this page or started another checkout by the time it answers.
+    const dropCheckout = async () => {
+        const { pathname, search } = router.state.location;
+        if (checkout === undefined || pathname !== "/settings/plan" || search.checkout !== checkout) {
+            return;
+        }
+        await navigate({ replace: true, search: ({ checkout: _checkout, ...rest }) => rest, to: "." });
+    };
     const confirm = useQuery({
-        enabled: routeSearch.checkout !== undefined && routeSearch.checkout !== CHECKOUT_CONFIRMED,
+        enabled: checkout !== undefined && checkout !== CHECKOUT_CONFIRMED,
         queryFn: async () => {
-            const answer = await convexClient().action(api.billing.confirmCheckout, {
-                sessionId: routeSearch.checkout ?? "",
-            });
+            const answer = await convexClient().action(api.billing.confirmCheckout, { sessionId: checkout ?? "" });
             if (answer === "unlocked") {
                 await Promise.all([
                     client.invalidateQueries({ queryKey: planQuery.queryKey }),
                     client.invalidateQueries({ queryKey: limitsQuery.queryKey }),
                 ]);
+                await dropCheckout();
             }
             return answer;
         },
-        queryKey: ["billing", "confirm", routeSearch.checkout, "settings"],
-        retry: false,
-        staleTime: Number.POSITIVE_INFINITY,
+        queryKey: ["billing", "confirm", checkout, "settings"],
+        ...confirmationOptions,
     });
-    const confirmingCheckout =
-        routeSearch.checkout !== undefined && routeSearch.checkout !== CHECKOUT_CONFIRMED && confirm.isPending;
+    return {
+        clear: () => {
+            void dropCheckout();
+        },
+        confirming:
+            checkout !== undefined && checkout !== CHECKOUT_CONFIRMED && (confirm.isPending || confirm.isFetching),
+        status: (
+            <CheckoutStatus
+                checkout={checkout}
+                confirm={confirm}
+                onRestored={() => {
+                    void dropCheckout();
+                }}
+                planLoaded={plan.data != null}
+            />
+        ),
+    };
+}
+
+interface PlanCheckout {
+    clear: () => void;
+    confirming: boolean;
+    status: ReactNode;
+}
+
+function FreePlan({
+    checkout,
+    personal,
+    reason,
+}: {
+    checkout: PlanCheckout;
+    personal: boolean;
+    reason?: PaywallTrigger;
+}) {
+    const settings = useIntlayer("dashboard-settings");
     let left: ReactNode = null;
     if (personal && reason === undefined) {
         left = <FreeUsage />;
@@ -742,7 +882,7 @@ function FreePlan({ personal, reason }: { personal: boolean; reason?: PaywallTri
     }
     const offer = (
         <div className="min-w-0">
-            <BuyPanel confirming={confirmingCheckout} />
+            <BuyPanel confirming={checkout.confirming} onRestored={checkout.clear} />
         </div>
     );
     const leftOrder = reason === undefined ? "order-2 @3xl:order-1" : "";
@@ -753,14 +893,7 @@ function FreePlan({ personal, reason }: { personal: boolean; reason?: PaywallTri
                 action={<span className="text-app-muted font-normal">{settings.usage.free}</span>}
                 title={settings.sections.plan}
             />
-            <CheckoutStatus
-                confirm={confirm}
-                checkout={routeSearch.checkout}
-                onRestored={() => {
-                    void plan.refetch();
-                }}
-                planLoaded={plan.data != null}
-            />
+            {checkout.status}
             {left === null ? (
                 offer
             ) : (

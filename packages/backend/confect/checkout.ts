@@ -3,6 +3,13 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SchemaGetter from "effect/SchemaGetter";
 
+export const decodeCheckoutFailure = Schema.decodeUnknownOption(
+    Schema.Struct({
+        code: Schema.Literals(["RATE_LIMITED", "UNAVAILABLE"]),
+        retryAfter: Schema.optional(Schema.Number),
+    })
+);
+
 export const CheckoutTrigger = Schema.String.check(Schema.isPattern(/^[a-z0-9_-]{1,40}$/i));
 
 export const Campaign = Schema.Struct({
@@ -17,7 +24,7 @@ export type Campaign = typeof Campaign.Type;
 export const CheckoutOptions = Schema.Struct({
     ...Campaign.fields,
     from: Schema.optional(CheckoutTrigger),
-    returnTo: Schema.optional(Schema.Literal("pro")),
+    returnTo: Schema.optional(Schema.Literals(["plan", "pro"])),
 });
 export type CheckoutOptions = typeof CheckoutOptions.Type;
 

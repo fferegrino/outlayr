@@ -14,6 +14,7 @@ import { AuthSplit, ContextPanel } from "@/components/account/auth";
 import { SessionEmail } from "@/components/brand-page";
 import { PERSONAL_LOOK, ProfileTile } from "@/components/dashboard/profile/tile";
 import { signOut } from "@/components/dashboard/shell/account-menu";
+import { RecoveryStatus, useRecovery } from "@/components/ui/recovery";
 import { convexClient } from "@/lib/convex";
 import { readProfileInvite } from "@/lib/profile-invite";
 import type { ProfileInvite } from "@/lib/profile-invite";
@@ -25,7 +26,7 @@ import { settleJob } from "@/lib/settle";
 
 type JoinKind = "expired" | "full" | "generic" | "invalid" | "lapsed" | "own";
 
-const kindOfStatus = (status: ClaimStatus): JoinKind => {
+const kindOfStatus = (status: Exclude<ClaimStatus, "rateLimited">): JoinKind => {
     switch (status) {
         case "claimed":
         case "invalid": {
@@ -134,6 +135,7 @@ function ProfilePanel({ look, name, ownerName }: { look: ProfileLook; name: stri
 function JoinSheet({ code, invite }: { code: string; invite: NonNullable<ProfileInvite> }) {
     const copy = useIntlayer("profile-sharing");
     const signedIn = useRouteContext({ from: "/_account", select: (context) => context.token !== null });
+    const recovery = useRecovery();
     const [busy, setBusy] = useState(false);
     const [refusal, setRefusal] = useState<JoinKind | null>(null);
     const look = inviteLook(invite.look) ?? PERSONAL_LOOK;
@@ -150,20 +152,32 @@ function JoinSheet({ code, invite }: { code: string; invite: NonNullable<Profile
             window.location.assign(`/login?redirect=${encodeURIComponent(`/join/${code}`)}`);
             return;
         }
-        if (busy) {
+        if (busy || recovery.limited) {
             return;
         }
+        recovery.clear();
         setBusy(true);
         return settleJob(
             async () => {
-                const result = await convexClient().mutation(api.profileSharing.claim, { code });
+                const result = await convexClient().mutation(api.profileSharing.claim, { code, recoveryErrors: true });
                 if (result.status === "joined" && result.profileId !== null) {
                     await switchToProfile(result.profileId, "/");
                     return;
                 }
+                if (result.status === "rateLimited") {
+                    recovery.rateLimit();
+                    return;
+                }
                 setRefusal(kindOfStatus(result.status));
             },
-            { done: () => setBusy(false), failed: () => setRefusal("generic") }
+            {
+                done: () => setBusy(false),
+                failed: (error) => {
+                    if (!recovery.fail(error)) {
+                        setRefusal("generic");
+                    }
+                },
+            }
         );
     };
 
@@ -200,13 +214,18 @@ function JoinSheet({ code, invite }: { code: string; invite: NonNullable<Profile
                     <Button
                         aria-busy={busy}
                         className="w-full"
-                        disabled={busy}
+                        disabled={busy || recovery.blocked}
                         onClick={() => join().catch(() => undefined)}
                         size="lg"
                     >
                         {busy ? copy.join.joining : copy.join.action}
                     </Button>
                 </div>
+                <RecoveryStatus
+                    className="mt-3"
+                    failure={recovery.failure}
+                    onRetry={() => join().catch(() => undefined)}
+                />
             </div>
         </AuthSplit>
     );
