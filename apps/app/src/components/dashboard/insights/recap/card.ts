@@ -6,23 +6,30 @@ export const CARD_SIZES = {
 
 export type CardSize = keyof typeof CARD_SIZES;
 
-export const SIZE_NAMES = Object.keys(CARD_SIZES).filter((name): name is CardSize => name in CARD_SIZES);
-
 export interface CardCategory {
     amount: string | null;
     color: string | null;
-    fraction: number;
     name: string;
     percent: string;
 }
 
+export interface CardDay {
+    color: string | null;
+    spent: number;
+}
+
+export interface CardTick {
+    index: number;
+    label: string;
+}
+
 export interface CardInput {
     categories: CardCategory[];
-    daysLine: string;
+    daily: CardDay[];
     headline: string;
     monthLabel: string;
+    ticks: CardTick[];
     total: string | null;
-    url: string;
 }
 
 const TOKENS = {
@@ -31,7 +38,6 @@ const TOKENS = {
     foreground: "--color-app-ink",
     muted: "--color-app-muted",
     tint: "--color-app-tint",
-    track: "--color-app-track",
 } as const;
 
 type Palette = Record<keyof typeof TOKENS, string>;
@@ -50,20 +56,19 @@ function paletteOf(host: Element): Palette {
         foreground: resolve(TOKENS.foreground),
         muted: resolve(TOKENS.muted),
         tint: resolve(TOKENS.tint),
-        track: resolve(TOKENS.track),
     };
     probe.remove();
     return palette;
 }
+
 const PAD = 72;
 const RADIUS = 56;
 const HEADLINE_SIZE = 96;
 const HEADLINE_LEADING = 108;
-const ROW_HEIGHT = 92;
-const BAR_HEIGHT = 24;
-const GAP = 2;
+const LEGEND_FONT = 56;
+const AXIS_FONT = 52;
+const LEGEND_MARKER = 16;
 const LOGO_SIZE = 64;
-const FIGURE_GAP = 32;
 const SANS = "Geist, ui-sans-serif, system-ui, sans-serif";
 const MONO = '"Geist Mono", ui-monospace, monospace';
 
@@ -103,7 +108,130 @@ function loadImage(source: string) {
     });
 }
 
-/** The recap as a PNG: the month, one headline, the split by category and where it came from. */
+function barPath(
+    context: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    radius: number
+) {
+    const r = Math.min(radius, width / 2, height);
+    context.beginPath();
+    context.moveTo(x, y + height);
+    context.lineTo(x, y + r);
+    context.quadraticCurveTo(x, y, x + r, y);
+    context.lineTo(x + width - r, y);
+    context.quadraticCurveTo(x + width, y, x + width, y + r);
+    context.lineTo(x + width, y + height);
+    context.closePath();
+}
+
+function barGeometry(count: number, contentWidth: number) {
+    const gap = count > 1 ? Math.min(12, Math.max(4, contentWidth * 0.008)) : 0;
+    const barWidth = count > 0 ? (contentWidth - gap * (count - 1)) / count : 0;
+    return { barWidth, gap };
+}
+
+function drawBars(
+    context: CanvasRenderingContext2D,
+    daily: readonly CardDay[],
+    options: { border: string; bottom: number; muted: string; top: number; width: number }
+) {
+    const { bottom, muted, top, width } = options;
+    const contentWidth = width - PAD * 2;
+    const count = daily.length;
+    const max = Math.max(...daily.map((day) => day.spent), 0);
+    context.strokeStyle = options.border;
+    context.lineWidth = 2;
+    context.beginPath();
+    context.moveTo(PAD, bottom + 1);
+    context.lineTo(width - PAD, bottom + 1);
+    context.stroke();
+    if (count === 0 || max <= 0) {
+        return;
+    }
+    const { barWidth, gap } = barGeometry(count, contentWidth);
+    if (barWidth <= 0) {
+        return;
+    }
+    const height = bottom - top;
+    for (const [index, day] of daily.entries()) {
+        if (day.spent <= 0) {
+            continue;
+        }
+        const barHeight = (day.spent / max) * height;
+        const x = PAD + index * (barWidth + gap);
+        context.fillStyle = day.color ?? muted;
+        barPath(context, x, bottom - barHeight, barWidth, barHeight, 6);
+        context.fill();
+    }
+}
+
+function drawTicks(
+    context: CanvasRenderingContext2D,
+    ticks: readonly CardTick[],
+    options: { baseline: number; color: string; count: number; width: number }
+) {
+    const { baseline, color, count, width } = options;
+    if (ticks.length === 0 || count <= 0) {
+        return;
+    }
+    const contentWidth = width - PAD * 2;
+    const { barWidth, gap } = barGeometry(count, contentWidth);
+    context.fillStyle = color;
+    context.font = `500 ${AXIS_FONT}px ${SANS}`;
+    for (const tick of ticks) {
+        if (tick.index < 0 || tick.index >= count) {
+            continue;
+        }
+        let x = PAD;
+        let align: CanvasTextAlign = "left";
+        if (tick.index === 0) {
+            x = PAD;
+            align = "left";
+        } else if (tick.index === count - 1) {
+            x = width - PAD;
+            align = "right";
+        } else {
+            x = PAD + tick.index * (barWidth + gap) + barWidth / 2;
+            align = "center";
+        }
+        context.textAlign = align;
+        context.fillText(tick.label, x, baseline);
+    }
+    context.textAlign = "left";
+}
+
+function drawLegend(
+    context: CanvasRenderingContext2D,
+    categories: readonly CardCategory[],
+    options: { baseline: number; foreground: string; muted: string; width: number }
+) {
+    const { baseline, foreground, muted, width } = options;
+    const shown = categories.slice(0, 2);
+    if (shown.length === 0) {
+        return;
+    }
+    const contentWidth = width - PAD * 2;
+    const gap = 36;
+    const columnWidth = (contentWidth - gap * (shown.length - 1)) / shown.length;
+    context.textAlign = "left";
+    for (const [index, category] of shown.entries()) {
+        const x = PAD + index * (columnWidth + gap);
+        context.fillStyle = category.color ?? muted;
+        context.beginPath();
+        context.arc(x + LEGEND_MARKER, baseline - 18, LEGEND_MARKER, 0, Math.PI * 2);
+        context.fill();
+        context.fillStyle = foreground;
+        context.font = `500 ${LEGEND_FONT}px ${SANS}`;
+        const figure = category.amount ?? category.percent;
+        const text = clip(context, `${category.name} ${figure}`, columnWidth - LEGEND_MARKER * 2 - 12);
+        context.fillText(text, x + LEGEND_MARKER * 2 + 12, baseline);
+    }
+}
+
+/** The recap as a PNG: the month, one headline, daily bars and the top categories, with amounts hidden by default. */
 export async function renderCard(input: CardInput, size: CardSize, logo: string | null): Promise<Blob> {
     const [width, height] = CARD_SIZES[size];
     const palette = paletteOf(document.querySelector(".app-shell") ?? document.body);
@@ -124,6 +252,7 @@ export async function renderCard(input: CardInput, size: CardSize, logo: string 
     context.stroke();
 
     context.textBaseline = "alphabetic";
+    context.textAlign = "left";
     context.fillStyle = palette.foreground;
     context.font = `500 42px ${SANS}`;
     context.fillText(input.monthLabel, PAD, PAD + 40);
@@ -134,78 +263,48 @@ export async function renderCard(input: CardInput, size: CardSize, logo: string 
 
     context.font = `600 ${HEADLINE_SIZE}px ${SANS}`;
     const headline = wrap(context, input.headline, width - PAD * 2);
-    let y = PAD + 150 + HEADLINE_SIZE;
+    let baseline = PAD + 150 + HEADLINE_SIZE;
     for (const line of headline) {
-        context.fillText(line, PAD, y);
-        y += HEADLINE_LEADING;
+        context.fillText(line, PAD, baseline);
+        baseline += HEADLINE_LEADING;
     }
+    const lastBaseline = baseline - HEADLINE_LEADING;
+    let chartTop = lastBaseline + 70;
     if (input.total !== null) {
-        context.fillStyle = palette.tint;
+        const totalBaseline = lastBaseline + 96;
+        context.fillStyle = palette.foreground;
         context.font = `600 56px ${MONO}`;
-        context.fillText(input.total, PAD, y);
-        y += 70;
+        context.fillText(input.total, PAD, totalBaseline);
+        chartTop = totalBaseline + 44;
     }
-    context.fillStyle = palette.muted;
-    context.font = `400 40px ${SANS}`;
-    context.fillText(input.daysLine, PAD, y);
-    y += 90;
-
-    if (input.categories.length > 0) {
-        drawCategories(context, input.categories, { height, palette, width, y });
+    const hasLegend = input.categories.length > 0;
+    const hasTicks = input.ticks.length > 0;
+    const legendBaseline = height - PAD - 8;
+    const tickBaseline = height - PAD - (hasLegend ? 92 : 4);
+    const chartBottom = tickBaseline - (hasTicks ? 68 : 16);
+    const chartHeight = Math.max(chartBottom - chartTop, 60);
+    const top = Math.max(PAD, chartBottom - chartHeight);
+    drawBars(context, input.daily, { border: palette.border, bottom: chartBottom, muted: palette.muted, top, width });
+    if (hasTicks) {
+        drawTicks(context, input.ticks, {
+            baseline: tickBaseline,
+            color: palette.muted,
+            count: input.daily.length,
+            width,
+        });
     }
-
-    context.fillStyle = palette.muted;
-    context.font = `400 38px ${MONO}`;
-    context.fillText(input.url, PAD, height - PAD);
+    if (hasLegend) {
+        drawLegend(context, input.categories, {
+            baseline: legendBaseline,
+            foreground: palette.foreground,
+            muted: palette.muted,
+            width,
+        });
+    }
 
     return new Promise<Blob>((resolve, reject) => {
         canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("The card could not be made"))), "image/png");
     });
-}
-
-/** The split bar and one row per category that fits above the footer. */
-function drawCategories(
-    context: CanvasRenderingContext2D,
-    categories: CardCategory[],
-    { height, palette, width, y: top }: { height: number; palette: Palette; width: number; y: number }
-) {
-    let y = top;
-    const barWidth = width - PAD * 2;
-    context.fillStyle = palette.track;
-    context.beginPath();
-    context.roundRect(PAD, y, barWidth, BAR_HEIGHT, BAR_HEIGHT / 2);
-    context.fill();
-    let x = PAD;
-    context.save();
-    context.beginPath();
-    context.roundRect(PAD, y, barWidth, BAR_HEIGHT, BAR_HEIGHT / 2);
-    context.clip();
-    for (const category of categories) {
-        const part = category.fraction * barWidth;
-        context.fillStyle = category.color ?? palette.muted;
-        context.fillRect(x, y, Math.max(part - GAP, 1), BAR_HEIGHT);
-        x += part;
-    }
-    context.restore();
-    y += BAR_HEIGHT + 56;
-
-    const room = Math.floor((height - PAD * 2 - 60 - y + 56) / ROW_HEIGHT);
-    for (const category of categories.slice(0, Math.max(room, 1))) {
-        context.fillStyle = category.color ?? palette.muted;
-        context.beginPath();
-        context.roundRect(PAD + 4, y - 26, 26, 26, 7);
-        context.fill();
-        const figure = category.amount ?? category.percent;
-        context.font = `500 42px ${MONO}`;
-        const nameRoom = width - PAD * 2 - 64 - context.measureText(figure).width - FIGURE_GAP;
-        context.textAlign = "right";
-        context.fillStyle = palette.foreground;
-        context.fillText(figure, width - PAD, y);
-        context.textAlign = "left";
-        context.font = `500 46px ${SANS}`;
-        context.fillText(clip(context, category.name, nameRoom), PAD + 64, y);
-        y += ROW_HEIGHT;
-    }
 }
 
 function logoSource(markup: string, tint: string) {
