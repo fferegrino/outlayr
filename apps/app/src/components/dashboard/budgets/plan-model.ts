@@ -1,4 +1,5 @@
 import { BUDGET_TYPE } from "@outlayr/money/budget-window";
+import { fixedOffset, wallNoon } from "@outlayr/money/ledger-zone";
 import { allocationsFor, partsByEntry } from "@outlayr/money/split";
 import { limitIn } from "@outlayr/money/valuation";
 import {
@@ -9,7 +10,15 @@ import {
     projectYear,
     shiftMonthKey,
 } from "@outlayr/money/year-plan";
-import type { MonthKey, PlanFlow, PlanGoal, YearPlanInput, YearProjection } from "@outlayr/money/year-plan";
+import type {
+    CategoryMonth,
+    MonthKey,
+    MonthProjection,
+    PlanFlow,
+    PlanGoal,
+    YearPlanInput,
+    YearProjection,
+} from "@outlayr/money/year-plan";
 
 import { accountRows } from "@/components/dashboard/accounts/model";
 import { goalViews } from "@/components/dashboard/goals/model";
@@ -52,7 +61,8 @@ export interface YearPlan {
 
 const MONTHS_PER_YEAR = 12;
 const LOOKBACK_MONTHS = 6;
-const NOON = 12;
+// Plan dates are ledger calendar days. Interpret them on the same wall clock on the server and in the browser.
+const PLAN_ZONE = { timeZone: "UTC", offsetAt: fixedOffset(0) };
 
 export const monthKeyOf = (periodKey: string): MonthKey =>
     monthKey(Number(periodKey.slice(0, 4)), Number(periodKey.slice(5, 7)) - 1);
@@ -62,12 +72,7 @@ export function periodKeyOfMonth(key: MonthKey): string {
     return `${year}-${String(monthIndex + 1).padStart(2, "0")}`;
 }
 
-// The year plan reads local dates, so each logged day lands mid-day in the browser's zone and never slips a month.
-const localDay = (day: string, hour = NOON, minute = 0, second = 0) =>
-    new Date(Number(day.slice(0, 4)), Number(day.slice(5, 7)) - 1, Number(day.slice(8, 10)), hour, minute, second);
-
-const isoDay = (date: Date) =>
-    `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+const isoDay = (date: Date) => date.toISOString().slice(0, 10);
 
 function monthlyLimit(amount: number, type: number): number {
     switch (type) {
@@ -111,20 +116,24 @@ export function yearPlanOf(
     year: number
 ): YearPlan {
     const { firstDayOfMonth } = ledger;
-    const now = localDay(ledger.today, 23, 59, 59);
-    const currentKey = monthKeyAt(now, firstDayOfMonth);
+    const now = new Date(`${ledger.today}T23:59:59.999Z`);
+    const currentKey = monthKeyAt(now, firstDayOfMonth, PLAN_ZONE);
     const lookback = isoDay(
         new Date(
             Math.min(
-                monthKeyWindow(shiftMonthKey(currentKey, -LOOKBACK_MONTHS), firstDayOfMonth).start.getTime(),
-                monthKeyWindow(monthKey(year, 0), firstDayOfMonth).start.getTime()
+                monthKeyWindow(shiftMonthKey(currentKey, -LOOKBACK_MONTHS), firstDayOfMonth, PLAN_ZONE).start.getTime(),
+                monthKeyWindow(monthKey(year, 0), firstDayOfMonth, PLAN_ZONE).start.getTime()
             )
         )
     );
-    const yearEnd = addDays(isoDay(monthKeyWindow(monthKey(year, 11), firstDayOfMonth).end), -1);
+    const yearEnd = addDays(isoDay(monthKeyWindow(monthKey(year, 11), firstDayOfMonth, PLAN_ZONE).end), -1);
 
+    // Server seeds and live collections can enumerate the same categories in different orders.
     const filed = new Map(
-        ledger.books.categories.filter((row) => row.deletedAt === null).map((row) => [row.localId, row])
+        ledger.books.categories
+            .filter((row) => row.deletedAt === null)
+            .toSorted((a, b) => a.sortOrder - b.sortOrder || a.seq - b.seq || a.localId.localeCompare(b.localId, "en"))
+            .map((row) => [row.localId, row])
     );
     const topLevel = (categoryId: string | null, income: boolean): string => {
         const row = categoryId === null ? undefined : filed.get(categoryId);
@@ -158,7 +167,7 @@ export function yearPlanOf(
         .map((row) => ({
             amount: row.amount,
             categoryId: topLevel(row.categoryId, row.income),
-            date: localDay(row.day),
+            date: new Date(wallNoon(row.day)),
             income: row.income,
         }));
 
@@ -172,14 +181,15 @@ export function yearPlanOf(
             ).map((part) => ({
                 amount: part.amount,
                 categoryId: topLevel(part.categoryId, schedule.seed.income),
-                date: localDay(charge.day),
+                date: new Date(wallNoon(charge.day)),
                 income: schedule.seed.income,
             }))
         )
     );
 
     // Rates are keyed by the UTC day of the instant, so the month opens in the ledger's zone, not the browser's.
-    const opensOn = (key: MonthKey) => new Date(startOfDay(ledger, isoDay(monthKeyWindow(key, firstDayOfMonth).start)));
+    const opensOn = (key: MonthKey) =>
+        new Date(startOfDay(ledger, isoDay(monthKeyWindow(key, firstDayOfMonth, PLAN_ZONE).start)));
     const plans = new Map<string, Map<MonthKey, number>>();
     for (const row of ledger.books.budgetPlans) {
         const inYear = row.month >= monthKey(year, 0) && row.month <= monthKey(year, 11);
@@ -227,6 +237,7 @@ export function yearPlanOf(
         plans,
         scheduled,
         year,
+        zone: PLAN_ZONE,
     };
     return { categories: meta, currentKey, goals, input, projection: projectYear(input) };
 }
@@ -235,6 +246,56 @@ export function useYearPlan(year: number): YearPlan {
     const { ledger, overview } = useDashboard();
     const { model } = useRecurringData();
     return yearPlanOf(ledger, model.schedules, goalViews(ledger, accountRows(ledger, overview)), year);
+}
+
+export function trimPlan(months: readonly MonthProjection[], categoryId: string, amount: number, through: MonthKey) {
+    const changes = new Map<MonthKey, number>();
+    let saves = 0;
+    let highest = 0;
+    for (const month of months) {
+        if (month.status === "closed" || month.key > through) {
+            continue;
+        }
+        const entry = month.categories.find((each) => each.categoryId === categoryId);
+        if (!entry || entry.actual >= entry.planned) {
+            continue;
+        }
+        highest = Math.max(highest, entry.planned);
+        const next = Math.max(amount, entry.actual);
+        if (next < entry.planned) {
+            changes.set(month.key, next);
+            saves += entry.planned - next;
+        }
+    }
+    return { changes, highest, saves };
+}
+
+/** The figure a year table's spending category cell shows: logged once closed, otherwise the plan. */
+export function yearSpendingCell(month: MonthProjection, entry: CategoryMonth | undefined): number | null {
+    if (!entry) {
+        return null;
+    }
+    return month.status === "closed" ? entry.actual : entry.planned;
+}
+
+/** The figure a group child shows so it sums to its summary row: logged closed, projected now, plan ahead. */
+export function yearGroupCell(month: MonthProjection, entry: CategoryMonth | undefined): number | null {
+    if (!entry) {
+        return null;
+    }
+    return month.status === "closed" ? entry.actual : entry.projected;
+}
+
+/**
+ * The running month's overspend past its category plans. Adding it to the planned category cells reaches the
+ * Spending row, which sums each category's projected figure.
+ */
+export function monthOverPlan(month: MonthProjection): number {
+    if (month.status !== "current") {
+        return 0;
+    }
+    const over = month.out - month.outPlanned;
+    return Math.max(0, over);
 }
 
 /** The snap a dragged or suggested amount lands on, coarser as the axis grows. */
