@@ -1,0 +1,68 @@
+export interface KindSwitchFields {
+    onChange: (next: "card" | "loan") => void;
+    options: readonly { label: string; value: "card" | "loan" }[];
+    value: "card" | "loan";
+}
+
+export interface LoanFields {
+    annualInterestLabel: string;
+    autopay: boolean;
+    autopayFootnote: string;
+    autopayLabel: string;
+    backLabel: string;
+    balanceDisplay: string;
+    balanceLeftLabel: string;
+    changeAmountLabel: string;
+    currencyCode: string;
+    dayLabel: (day: number) => string;
+    firstDue: Date;
+    firstPaymentLabel: string;
+    firstPaymentValue: string;
+    frequencyLabel: string;
+    frequencyValue: string;
+    interestDisplay: string;
+    interestInvalid: boolean;
+    interestText: string;
+    lastPaymentLabel: string;
+    lastPaymentValue: string;
+    lender: string;
+    lenderLabel: string;
+    monthlyPaymentLabel: string;
+    name: string;
+    nameLabel: string;
+    namePlaceholder: string;
+    nextPaymentDetail: string | null;
+    nextPaymentLabel: string;
+    nextPaymentValue: string;
+    onAutopayChange: (value: boolean) => void;
+    onBack: () => void;
+    onBalancePress: () => void;
+    onCurrencyPress: () => void;
+    onFirstDueChange: (date: Date) => void;
+    onInterestChange: (value: string) => void;
+    onInterestPress: () => void;
+    onLenderChange: (value: string) => void;
+    onNameChange: (value: string) => void;
+    onPaidFromPress: () => void;
+    onPaymentDayChange: (day: number) => void;
+    onPaymentPress: () => void;
+    onPrincipalPress: () => void;
+    onSubmitName: () => void;
+    onTermChange: (value: string) => void;
+    onTermPress: () => void;
+    originalAmountLabel: string;
+    paidFromLabel: string;
+    paidFromValue: string;
+    paymentAmount: number;
+    paymentDay: number;
+    paymentDayLabel: string;
+    paymentDisplay: string;
+    principalDisplay: string;
+    scheduleTitle: string;
+    step: 1 | 2;
+    termInvalid: boolean;
+    termLabel: string;
+    termText: string;
+    termValue: string;
+    termsTitle: string;
+}

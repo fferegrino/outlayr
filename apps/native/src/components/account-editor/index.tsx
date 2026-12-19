@@ -1,13 +1,25 @@
 import { Host } from "@expo/ui";
 import { ScrollView, useNativeState, VStack } from "@expo/ui/swift-ui";
 import type { TextFieldRef } from "@expo/ui/swift-ui";
-import { animation, blur, opacity, overlay, padding, scrollDismissesKeyboard } from "@expo/ui/swift-ui/modifiers";
+import {
+    animation,
+    blur,
+    id as scrollId,
+    onAppear,
+    opacity,
+    overlay,
+    padding,
+    scrollDismissesKeyboard,
+    scrollPosition,
+    scrollTargetLayout,
+} from "@expo/ui/swift-ui/modifiers";
 import { Stack, useRouter } from "expo-router";
 import { useRef, useState } from "react";
 import { useWindowDimensions, View } from "react-native";
 import Animated, { useAnimatedStyle, useDerivedValue, useSharedValue, withTiming } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { AccountPickerSheet } from "@/components/account-picker-sheet";
 import { AmountEntrySheet } from "@/components/amount-entry-sheet";
 import { CurrencyPickerSheet } from "@/components/currency-picker-sheet";
 import { EditorCta } from "@/components/editor-cta";
@@ -77,16 +89,21 @@ export default function AccountEditor(props: AccountEditorProps) {
         isSubmitting,
         lastFree,
         limitSheet,
+        loanAmountSheet,
+        loanPicker,
         name,
         openPicker,
         person,
         pickerOpen,
+        primaryLabel,
+        primaryPress,
         resetIdentity,
-        submit,
         tint,
     } = useAccountForm(props);
     const nameState = useNativeState(name);
+    const formScroll = useNativeState<string | null>(null);
     const nameRef = useRef<TextFieldRef>(null);
+    const scrollTarget = fields.loan === null ? "editor-top" : `loan-step-${fields.loan.step}`;
 
     const containerHeight = useSharedValue(0);
     const heroRestTop = useDerivedValue(() => HEADER_HEIGHT + HERO_TOP_PADDING);
@@ -163,10 +180,20 @@ export default function AccountEditor(props: AccountEditorProps) {
                         modifiers={[
                             // The decimal pad has no return key: a drag must dismiss it without collapsing the sheet.
                             scrollDismissesKeyboard("immediately"),
+                            scrollPosition(formScroll, { anchor: "top" }),
                             ...underPicker,
                         ]}
                     >
-                        <VStack modifiers={[padding({ horizontal: 20, top: FORM_TOP_MARGIN })]} spacing={0}>
+                        <VStack
+                            modifiers={[scrollTargetLayout(), padding({ horizontal: 20, top: FORM_TOP_MARGIN })]}
+                            spacing={0}
+                        >
+                            <VStack
+                                key={scrollTarget}
+                                modifiers={[scrollId(scrollTarget), onAppear(() => formScroll.set(scrollTarget))]}
+                            >
+                                {null}
+                            </VStack>
                             <AccountEditorDetailsSection
                                 {...fields}
                                 hairline={[overlay({ color: withAlpha(colors.foreground, 0.08) })]}
@@ -209,12 +236,7 @@ export default function AccountEditor(props: AccountEditorProps) {
                     {lastFree ? (
                         <Text className="text-footnote text-muted px-1 pb-2">{t("accounts.lastFree")}</Text>
                     ) : null}
-                    <EditorCta
-                        busy={isSubmitting}
-                        canSave={canSave}
-                        label={t(props.mode === "create" ? "accounts.addAccount" : "accounts.saveAccount")}
-                        onPress={submit}
-                    />
+                    <EditorCta busy={isSubmitting} canSave={canSave} label={primaryLabel} onPress={primaryPress} />
                 </View>
             </Animated.View>
 
@@ -222,6 +244,8 @@ export default function AccountEditor(props: AccountEditorProps) {
 
             <AmountEntrySheet {...balanceSheet} />
             <AmountEntrySheet {...limitSheet} />
+            <AmountEntrySheet {...loanAmountSheet} />
+            <AccountPickerSheet {...loanPicker} />
 
             <IdentityFlyUpLayer
                 color={tint}
