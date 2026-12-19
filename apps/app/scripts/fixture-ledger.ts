@@ -6,6 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { PushRow } from "@outlayr/backend/confect/sync";
 import { api } from "@outlayr/backend/convex/_generated/api";
 import { FREE_BUDGETS } from "@outlayr/money/free-limits";
+import { RECURRING_TYPE } from "@outlayr/money/recurrence";
 import type { ConvexHttpClient } from "convex/browser";
 
 import type { ImportRecord } from "../src/components/dashboard/import/store";
@@ -135,7 +136,7 @@ export function fixtureRows({ features = false }: { features?: boolean } = {}) {
         const day = Math.floor(date / DAY_MS) * DAY_MS;
         const d = new Date(day);
         const amount = i % 12 === 0 ? 300 : (100 + ((i * 97) % 5000)) / 100;
-        rows.push({
+        const row = {
             deletedAt: null,
             updatedAt: date,
             table: "transactions",
@@ -161,7 +162,9 @@ export function fixtureRows({ features = false }: { features?: boolean } = {}) {
                 recurringType: 0,
                 ...changes,
             },
-        });
+        } satisfies PushRow;
+        rows.push(row);
+        return { ...row.fields, localId };
     };
     for (let i = 0; i < 3600; i += 1) {
         transaction(
@@ -266,6 +269,83 @@ export function fixtureRows({ features = false }: { features?: boolean } = {}) {
                 targetDate: today + 365 * DAY_MS,
             },
         });
+        transaction("recurring-streaming", 80, today - 30 * DAY_MS + 9 * 3_600_000, "Streaming plan", {
+            accountId: "a0",
+            amount: 12.99,
+            amountUsd: 12.99,
+            categoryId: "c2",
+            income: false,
+            recurringCoefficient: 1,
+            recurringType: RECURRING_TYPE.monthly,
+        });
+        transaction("recurring-gym", 81, today - 29 * DAY_MS + 9 * 3_600_000, "Gym membership", {
+            accountId: "a0",
+            amount: 25,
+            amountUsd: 25,
+            categoryId: "c3",
+            income: false,
+            recurringCoefficient: 1,
+            recurringType: RECURRING_TYPE.monthly,
+        });
+        const monthly = { recurringType: RECURRING_TYPE.monthly };
+        transaction("recurring-internet", 91, today - 33 * DAY_MS, "Internet", {
+            ...monthly,
+            amount: 12_000,
+            amountUsd: 30,
+            currency: "VES",
+            exchangeRate: 400,
+        });
+        transaction("recurring-salary", 96, today - 24 * DAY_MS, "Salary", {
+            ...monthly,
+            amount: 2800,
+            amountUsd: 2800,
+        });
+        transaction("recurring-domain", 97, today - 356 * DAY_MS, "Domain renewal", {
+            amount: 120,
+            amountUsd: 120,
+            recurringType: RECURRING_TYPE.yearly,
+        });
+        transaction("recurring-course", 98, today - 42 * DAY_MS, "Course", {
+            ...monthly,
+            recurringEndDate: today - 42 * DAY_MS,
+        });
+        const music = transaction("recurring-music", 99, today - 20 * DAY_MS, "Music lessons", {
+            onceRecurring: true,
+        });
+        const pause = {
+            fromId: music.localId,
+            resumes: null,
+            seed: { ...music, ...monthly },
+            since: new Date(today - DAY_MS).toISOString().slice(0, 10),
+            toId: null,
+        };
+        rows.push({
+            ...meta,
+            table: "appMeta",
+            localId: "recurring",
+            fields: { value: JSON.stringify({ dismissed: [], paused: [pause] }) },
+        });
+        // Three steady charges nobody marked recurring, so the Detected queue has candidates to review.
+        for (const [name, index, amount, accountId, categoryId] of [
+            ["Figma", 82, 12, "a0", "c5"],
+            ["Dropbox", 85, 10, "a1", "c6"],
+        ] as const) {
+            for (const [step, offset] of [88, 58, 27].entries()) {
+                transaction(
+                    `${name.toLowerCase()}-${step}`,
+                    index + step,
+                    today - offset * DAY_MS + 9 * 3_600_000,
+                    name,
+                    {
+                        accountId,
+                        amount,
+                        amountUsd: amount,
+                        categoryId,
+                        income: false,
+                    }
+                );
+            }
+        }
     }
     return rows;
 }
