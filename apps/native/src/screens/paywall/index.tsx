@@ -31,6 +31,7 @@ import {
     KeepLine,
     rowsOf,
     TierTile,
+    trialHighlight,
     TILE_HEIGHT,
     TrialTerms,
 } from "./paywall-parts";
@@ -256,6 +257,12 @@ export function PaywallView({
             selected={tier === flow.tier}
             stacked={!wide && !overlap}
             tier={tier}
+            // An upgrade never carries a trial, and monthly plans have none.
+            trialDays={trialHighlight(
+                flow.plans,
+                tier,
+                flow.bankRegion && flow.mode === "buy" && flow.period === "annual"
+            )}
         />
     ));
     const hero = <Hero band={band} overlap={overlap} tiles={tiles} />;
@@ -289,6 +296,7 @@ export function PaywallView({
                             onSelect={flow.select}
                             plans={flow.plans === null ? null : flow.choices}
                             selected={flow.period}
+                            trialPerMonth={flow.trigger !== "onboarding"}
                         />
                         <StoreTerms plan={flow.plan} />
                         {flow.plan?.trial == null ? <KeepLine /> : null}
