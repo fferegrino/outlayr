@@ -1,7 +1,6 @@
 import { useMirror } from "@outlayr/shared/lifecycle";
 import { useMatch } from "@tanstack/react-router";
-import { AlertDialog } from "panelui-web/alert-dialog";
-import { useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
 import type { ReactElement } from "react";
 import { useIntlayer } from "react-intlayer";
 import { toast } from "sonner";
@@ -11,18 +10,17 @@ import { accountRows } from "@/components/dashboard/accounts/model";
 import { useDashboard } from "@/components/dashboard/shell/dashboard";
 import { useLedgerCommitter } from "@/components/dashboard/shell/ledger-committer";
 import { keptImported } from "@/lib/app-import/extras";
-import { undoAppImportRows } from "@/lib/app-import/writes";
-import { undoRows } from "@/lib/import-writes";
 import { useLanded } from "@/lib/ledger-db";
 import { useDisplayFormat } from "@/lib/ledger-settings";
 
+import { usePhoneDialog, ImportConfirm } from "./dialogs";
 import { draftStore } from "./draft";
 import { isInFlight, markInFlight, reconciledRepair, reconciledUndo, syncedIds } from "./repair";
 import { importStore, undoable } from "./store";
 import type { ImportRecord, ImportStore } from "./store";
-import { balanceAfterRemoval, removedValue } from "./undo-value";
+import { balanceAfterRemoval, removedValue, undoPlan } from "./undo-value";
 
-export function useUserId() {
+function useUserId() {
     return useMatch({ from: "/_account/_app", select: (match) => match.loaderData?.userId });
 }
 
@@ -36,17 +34,18 @@ export function useDraftStore() {
     return userId ? draftStore(userId) : null;
 }
 
-/** The one account an import went into, with its balance now: the undo dialog shows where it lands after. */
-export function useImportAccount(record: Pick<ImportRecord, "accountIds"> | null) {
-    const { ledger, overview } = useDashboard();
-    if (record === null || record.accountIds.length !== 1) {
-        return null;
-    }
-    const [id] = record.accountIds;
-    return accountRows(ledger, overview).find((row) => row.id === id) ?? null;
+function planFor(ledger: Parameters<typeof undoPlan>[0], target: ImportRecord, at: number) {
+    const kept =
+        target.source === "moneyManager" ||
+        target.source === "tuCaja" ||
+        target.source === "bluecoins" ||
+        target.source === "moneyPro"
+            ? keptImported(target.id)
+            : null;
+    return undoPlan(ledger, target, kept, at);
 }
 
-export function useUndoImport() {
+function useUndoImport() {
     const store = useImportStore();
     const committer = useLedgerCommitter();
     const { history } = useIntlayer("dashboard-import");
@@ -65,28 +64,18 @@ export function useUndoImport() {
             return;
         }
         const now = Date.now();
-        const ledger = committer.current();
-        const kept =
-            target.source === "moneyManager" ||
-            target.source === "tuCaja" ||
-            target.source === "bluecoins" ||
-            target.source === "moneyPro"
-                ? keptImported(target.id)
-                : null;
-        const { rows } = kept
-            ? undoAppImportRows(ledger, kept, now)
-            : undoRows(
-                  ledger.books,
-                  {
-                      accountIds: target.createdAccountIds,
-                      categoryIds: target.createdCategoryIds,
-                      entryIds: target.entryIds,
-                  },
-                  now
-              );
+        const { rows, count: removedCount, account } = planFor(committer.current(), target, now);
+        const accountName = account?.name;
+        let description: string | undefined;
+        if (removedCount > 0) {
+            description = accountName
+                ? history.undoRemovedFrom({ account: accountName, count: removedCount })
+                : history.undoRemoved({ count: removedCount });
+        }
         store.change(target.id, { undoPending: true, undoneAt: now });
         const toastId = toast(history.importUndone.value, {
             action: { label: history.dismiss.value, onClick: () => toast.dismiss(toastId) },
+            description,
         });
         const release = markInFlight(target.id);
         void committer
@@ -98,7 +87,10 @@ export function useUndoImport() {
                 }
                 store.change(target.id, { undoPending: false, undoneAt: null });
                 toast.dismiss(toastId);
-                toast.error(history.undoFailed.value);
+                const errorId = toast.error(history.undoFailed.value, {
+                    action: { label: history.dismiss.value, onClick: () => toast.dismiss(errorId) },
+                    description: history.undoFailedBody.value,
+                });
             })
             .finally(release);
     };
@@ -134,41 +126,42 @@ export function useImportReconcile(store: ImportStore | null, records: readonly 
 
 export function UndoDialog({ record, trigger }: { record: ImportRecord; trigger: ReactElement }) {
     const { cancel, flow, undoDialog } = useIntlayer("dashboard-import");
+    const phone = usePhoneDialog();
+    const [open, setOpen] = useState(false);
     const undo = useUndoImport();
-    const account = useImportAccount(record);
-    const { ledger } = useDashboard();
+    const { ledger, overview } = useDashboard();
     const { money } = useDisplayFormat();
-    const kept = keptImported(record.id);
-    const entryIds = new Set(kept?.entryIds ?? record.entryIds);
-    const transferIds = new Set(kept?.transferIds);
-    // Attempted repairs keep their ids, but only rows the ledger actually holds are removed, as in `undoRows`.
-    const liveEntryIds = ledger.books.transactions
-        .filter((row) => row.deletedAt === null && entryIds.has(row.localId))
-        .map((row) => row.localId);
-    const removed = account ? removedValue(ledger, account.id, [...liveEntryIds, ...transferIds]) : 0;
-    const removedCount = liveEntryIds.length;
+    const plan = planFor(ledger, record, ledger.now);
+    const account = plan.account && accountRows(ledger, overview).find((row) => row.id === plan.account?.localId);
+    const removed = account ? removedValue(ledger, account.id, plan.ids) : 0;
+    const removedCount = plan.count;
+    const description = phone ? record.name : flow.undoBody({ file: record.name });
     return (
-        <AlertDialog>
-            <AlertDialog.Trigger render={trigger} />
-            <AlertDialog.Content className="app-shell max-w-[448px]" tone="destructive">
-                <AlertDialog.Title>{undoDialog.title}</AlertDialog.Title>
-                <AlertDialog.Description className="text-app-label! leading-5">
-                    {flow.undoBody({ count: removedCount.toLocaleString(), file: record.name })}
-                </AlertDialog.Description>
-                <div className="border-t">
-                    <Fact label={undoDialog.entriesRemoved}>{removedCount.toLocaleString()}</Fact>
-                    {account ? (
-                        <Fact label={undoDialog.balanceAfter({ account: account.name })}>
-                            {money(balanceAfterRemoval(account.balance, removed), account.currency)}
-                        </Fact>
-                    ) : null}
-                </div>
-                <p className="text-muted-foreground text-app-label px-1 pt-3 leading-5">{flow.reimport}</p>
-                <AlertDialog.Footer>
-                    <AlertDialog.Cancel>{cancel}</AlertDialog.Cancel>
-                    <AlertDialog.Action onClick={() => undo(record)}>{undoDialog.confirm}</AlertDialog.Action>
-                </AlertDialog.Footer>
-            </AlertDialog.Content>
-        </AlertDialog>
+        <ImportConfirm
+            cancelLabel={cancel}
+            confirmLabel={undoDialog.confirm}
+            description={description}
+            onClose={() => setOpen(false)}
+            onConfirm={() => {
+                setOpen(false);
+                undo(record);
+            }}
+            onOpenChange={setOpen}
+            open={open}
+            title={undoDialog.title}
+            trigger={trigger}
+        >
+            <div className="border-app-rule border-t">
+                <Fact label={undoDialog.entriesRemoved}>{removedCount.toLocaleString()}</Fact>
+                {account ? (
+                    <Fact label={undoDialog.balanceAfter({ account: account.name })}>
+                        {money(balanceAfterRemoval(account.balance, removed), account.currency)}
+                    </Fact>
+                ) : null}
+            </div>
+            <p className="text-muted-foreground text-app-label px-1 pt-2 leading-5">
+                {phone ? undoDialog.laterStays : flow.reimport}
+            </p>
+        </ImportConfirm>
     );
 }

@@ -14,6 +14,7 @@ import { transferAccounts } from "@/lib/transfer-create";
 
 import { askSuggestions, MAX_ASKED } from "./ai";
 import type { AiAnswer } from "./ai";
+import type { BalanceProjection } from "./done-totals";
 import { useDraft } from "./draft";
 import type { Draft, DraftSource, DraftStore } from "./draft";
 import { DoneStep, ImportingStep, useRunImport } from "./file-done";
@@ -23,7 +24,8 @@ import type { Upload } from "./file-flow";
 import { MatchStep } from "./file-match";
 import { ResolveStep } from "./file-resolve";
 import type { AiStatus } from "./file-resolve";
-import { fileLabel, importable, ReviewStep, useAccountCurrency } from "./file-review";
+import { fileLabel, importable, ReviewStep, useAccountCurrency, useReviewProjection } from "./file-review";
+import { FileStepDirectionContext } from "./file-shell";
 import { UploadStep } from "./file-upload";
 import { peekHandOff, takeHandOff } from "./hand-off";
 import type { HandOff } from "./hand-off";
@@ -33,13 +35,14 @@ import { useNotionAllowed } from "./notion";
 import { ImportOriginContext } from "./parts";
 import { recoveredImport, syncedIds } from "./repair";
 import { useDraftStore, useImportStore } from "./undo";
+import { WizardFocus } from "./wizard-focus";
 
 type Kind = "csv" | "pdf";
 
 type Run =
     | { count: number; kind: "failed"; reason: "commit" | "storage" }
     | { kind: "idle" }
-    | { count: number; kind: "importing"; model: FileModel };
+    | { count: number; kind: "importing"; model: FileModel; projection: BalanceProjection | null };
 
 const NO_ASKED = [] as const;
 
@@ -150,6 +153,7 @@ function Wizard({
     const ai = useSuggestions(draft, model, store);
     const runImport = useRunImport();
     const notionAllowed = useNotionAllowed();
+    const { projection } = useReviewProjection(draft, model);
 
     if (draft.step === "match") {
         return <MatchStep draft={draft} onCancel={onCancel} onDifferentFile={onDifferentFile} store={store} />;
@@ -160,6 +164,13 @@ function Wizard({
                 ai={ai.status}
                 draft={draft}
                 model={model}
+                onBack={() => {
+                    if (draft.source === "pdf") {
+                        onDifferentFile();
+                        return;
+                    }
+                    store.change({ step: "match" });
+                }}
                 onCancel={onCancel}
                 onRetryAi={ai.retry}
                 onTurnOnAi={allowAi}
@@ -168,13 +179,13 @@ function Wizard({
         );
     }
     if (run.kind === "importing") {
-        return <ImportingStep count={run.count} draft={draft} />;
+        return <ImportingStep count={run.count} draft={draft} model={run.model} projection={run.projection} />;
     }
     const finish = (finished: Finished) => {
         store.clear();
         onFinished(finished);
     };
-    const start = () => {
+    const start = (imported: BalanceProjection | null) => {
         if (draft.source === "notion" && !notionAllowed) {
             onCancel();
             return;
@@ -188,7 +199,7 @@ function Wizard({
         const held = failed ? store.pending(draft.id) : null;
         if (held) {
             const count = held.plan.entries.length;
-            setRun({ count, kind: "importing", model });
+            setRun({ count, kind: "importing", model, projection: imported });
             runImport(
                 draft,
                 model,
@@ -202,7 +213,7 @@ function Wizard({
             return;
         }
         const count = importable(model).length;
-        setRun({ count, kind: "importing", model });
+        setRun({ count, kind: "importing", model, projection: imported });
         runImport(draft, model, {
             // The Plan page opens over a wizard that never started, so it must read as review again.
             capped: () => setRun({ kind: "idle" }),
@@ -217,19 +228,22 @@ function Wizard({
             failed={failed}
             lost={lost}
             model={model}
-            onBack={() =>
-                store.change({
-                    step: draft.source === "pdf" || draft.targets.includes("account") ? "resolve" : "match",
-                })
-            }
+            onBack={() => store.change({ step: "resolve" })}
             onImport={start}
             onStartOver={onDifferentFile}
+            projection={projection}
             restored={restored}
             retryCount={failed ? failedCount : null}
             startOverDisabled={startOverDisabled}
             store={store}
         />
     );
+}
+
+// A handoff must not replace the frozen plan before its landed rows have been reconciled.
+function interrupted(store: DraftStore) {
+    const { draft } = store.snapshot();
+    return draft && (store.pending(draft.id) !== null || store.pendingLost(draft.id));
 }
 
 const draftSource = (handed: HandOff["source"]): DraftSource => (handed === "notion" ? "notion" : "csv");
@@ -271,7 +285,7 @@ export function FileImport({ fromData = false, kind }: { fromData?: boolean; kin
         });
 
     const read = async (file: File, source: DraftSource) => {
-        if (!store) {
+        if (!store || interrupted(store)) {
             return;
         }
         const pdf = isPdf(file);
@@ -291,7 +305,7 @@ export function FileImport({ fromData = false, kind }: { fromData?: boolean; kin
             source,
             today: ledger.today,
         });
-        if (turn !== reading.current) {
+        if (turn !== reading.current || interrupted(store)) {
             return;
         }
         if (!outcome.ok) {
@@ -333,11 +347,16 @@ export function FileImport({ fromData = false, kind }: { fromData?: boolean; kin
         setDirection(order.indexOf(step) > order.indexOf(shownStep) ? "next" : "prev");
         setShownStep(step);
     }
+    const focusStep = run.kind === "importing" ? "importing" : step;
     const wrap = (view: ReactNode) => (
         <ImportOriginContext value={fromData}>
-            <div className="app-step-in flex min-h-full min-w-0 flex-1 flex-col" data-step={direction} key={step}>
-                {view}
-            </div>
+            <FileStepDirectionContext value={direction}>
+                <WizardFocus back={direction === "prev"} step={failed ? "failed" : focusStep}>
+                    <div className="flex min-h-full min-w-0 flex-1 flex-col" key={step}>
+                        {view}
+                    </div>
+                </WizardFocus>
+            </FileStepDirectionContext>
         </ImportOriginContext>
     );
 
@@ -357,9 +376,9 @@ export function FileImport({ fromData = false, kind }: { fromData?: boolean; kin
     // A reload left a plan whose commit failed; rows that landed need a record before the draft is cleared.
     const startOver = () => {
         const held = draft && store ? store.pending(draft.id) : null;
-        if (held && draft && records) {
+        if (held && draft) {
             // The record is rebuilt from the synced ledger, and a send still in flight would land after it.
-            if (!landed || sending > 0) {
+            if (!records || !landed || sending > 0) {
                 return;
             }
             const recovered = recoveredImport(
