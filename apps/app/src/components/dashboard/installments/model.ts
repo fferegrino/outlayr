@@ -225,9 +225,14 @@ export function planViews(ledger: Ledger): PlanView[] {
             currency
         );
         let left = standing.scheduled;
+        // Standing is in payment order. Stored sequences can have gaps or be out of order after edits.
+        let scheduledIndex = 0;
         const shown = standing.rows.map((each, index): InstallmentView => {
             const day = dayOf(each.row.dueDate.getTime());
             left = roundMoney(left - each.owed, decimalsFor(currency));
+            if (each.row.sequence > 0) {
+                scheduledIndex += 1;
+            }
             return {
                 amount: each.row.amount,
                 covered: each.covered,
@@ -242,11 +247,11 @@ export function planViews(ledger: Ledger): PlanView[] {
                 paidFrom: each.status === "paid" ? (paidBy[index]?.from ?? null) : null,
                 paidOn: each.status === "paid" && paidBy[index] ? dayOf(paidBy[index].at) : null,
                 remaining: each.remaining,
-                sequence: each.row.sequence,
+                sequence: each.row.sequence === 0 ? 0 : scheduledIndex,
                 status: each.status,
             };
         });
-        const installments = shown.filter((row) => row.sequence > 0).toSorted((a, b) => a.sequence - b.sequence);
+        const installments = shown.filter((row) => row.sequence > 0);
         const late = shown.filter((row) => row.overdue);
         const [firstLate] = late;
         const purchase = books.transactions.find((row) => row.localId === plan.transactionId && row.deletedAt === null);
@@ -255,9 +260,9 @@ export function planViews(ledger: Ledger): PlanView[] {
         const finisher = standing.finished ? paidBy.at(-1) : null;
         const bounds: { sequence: number; until: number }[] = [];
         let until = 0;
-        for (const each of standing.rows) {
+        for (const each of shown) {
             until += toMinor(each.owed, currency);
-            bounds.push({ sequence: each.row.sequence, until });
+            bounds.push({ sequence: each.sequence, until });
         }
         let poured = 0;
         const paymentViews = payments.map((payment) => {
@@ -381,6 +386,56 @@ export function monthTotals(
     });
 }
 
+export interface TrackSegment {
+    fill: number;
+    id: string;
+    overdue: boolean;
+    sequence: number;
+}
+
+export interface PlanTrack {
+    /** Share of every scheduled installment already covered, 0 to 1. */
+    coverage: number;
+    segments: readonly TrackSegment[];
+}
+
+const share = (covered: number, owed: number) => (owed <= 0 ? 1 : Math.min(1, Math.max(0, covered / owed)));
+
+/** One segment per scheduled installment; the upfront row is separate and late fees ride on their row. */
+export function planTrack(view: Pick<PlanView, "rows">): PlanTrack {
+    const scheduled = view.rows
+        .filter((row) => row.sequence > 0)
+        .toSorted((a, b) => a.sequence - b.sequence || a.dueAt - b.dueAt || a.id.localeCompare(b.id, "en"));
+    const segments = scheduled.map((row): TrackSegment => {
+        let fill = 0;
+        if (row.status === "paid") {
+            fill = 1;
+        } else if (row.status === "partial") {
+            fill = share(row.covered, row.owed);
+        }
+        return { fill, id: row.id, overdue: row.overdue, sequence: row.sequence };
+    });
+    const covered = segments.reduce((total, segment) => total + segment.fill, 0);
+    return { coverage: segments.length === 0 ? 0 : covered / segments.length, segments };
+}
+
+export interface ComingGroup {
+    key: "overdue" | "coming";
+    rows: readonly ComingRow[];
+}
+
+/** Overdue rows first, once each, then the selected month's open dates. Empty groups are left out. */
+export function comingGroups(rows: readonly ComingRow[], month: string, today: string): ComingGroup[] {
+    const overdue = rows.filter(({ row }) => row.day < today);
+    const coming = rows.filter(({ row }) => row.day >= today && row.day.slice(0, 7) === month);
+    return (
+        [
+            { key: "overdue" as const, rows: overdue },
+            { key: "coming" as const, rows: coming },
+        ] as const
+    ).filter((group) => group.rows.length > 0);
+}
+
 /** The last open day across every active plan, or null when nothing is left. */
 export function debtFree(rows: readonly ComingRow[]): string | null {
     return rows.reduce<string | null>(
@@ -453,22 +508,6 @@ export const leftAfterPaying = (view: Pick<PlanView, "currency" | "left">, amoun
 
 export const openRows = (view: Pick<PlanView, "rows">) => view.rows.filter((row) => row.status !== "paid");
 
-export interface LiveOrder {
-    /** The row's 1-based place among the rows still on the plan, by due date. */
-    index: number;
-    last: boolean;
-    total: number;
-}
-
-/** The rows still on the plan, numbered by due date so a deleted row never leaves "3 of 2" behind. */
-export function liveOrder(view: Pick<PlanView, "rows">): Map<string, LiveOrder> {
-    const ordered = view.rows.toSorted(
-        (a, b) => a.day.localeCompare(b.day, "en") || a.dueAt - b.dueAt || a.id.localeCompare(b.id, "en")
-    );
-    const total = ordered.length;
-    return new Map(ordered.map((row, index) => [row.id, { index: index + 1, last: index === total - 1, total }]));
-}
-
 /** Pours the plan's total paid, plus this payment, through the same oldest-first allocator the save path uses,
  * with the fee as edited, and names the first row still owing. */
 export function owingAfter(
@@ -489,9 +528,3 @@ export function owingAfter(
 
 export const planById = (views: readonly PlanView[], planId: string) =>
     views.find((view) => view.id.toLowerCase() === planId.toLowerCase()) ?? null;
-
-/** The row a plan pays next, only while it is still the pinned one; a moved target reads null. */
-export function freshTarget(views: readonly PlanView[], planId: string, pinnedId: string): InstallmentView | null {
-    const view = planById(views, planId);
-    return view?.next?.id === pinnedId ? view.next : null;
-}

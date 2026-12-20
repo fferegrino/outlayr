@@ -13,7 +13,16 @@ import {
     transferRow,
 } from "@/lib/test-ledger";
 
-import { cadenceOf, freshTarget, installmentsSummary, monthTotals, owingAfter, planViews, visibleRows } from "./model";
+import {
+    cadenceOf,
+    comingGroups,
+    installmentsSummary,
+    monthTotals,
+    owingAfter,
+    planTrack,
+    planViews,
+    visibleRows,
+} from "./model";
 import type { ComingRow, InstallmentView, PlanView } from "./model";
 
 const NOW = Date.parse("2026-11-10T15:00:00Z");
@@ -33,6 +42,7 @@ function ledgerWith({
     deleted = [],
     fees = [],
     funding = [],
+    upfront = 0,
     outside = [],
     transfers = [],
 }: {
@@ -40,6 +50,7 @@ function ledgerWith({
     deleted?: string[];
     fees?: [number, string][];
     funding?: [number, string, string][];
+    upfront?: number;
     outside?: [number, string][];
     transfers?: [number, string][];
 }) {
@@ -63,16 +74,29 @@ function ledgerWith({
                     transactionId: "desk",
                 }),
             ],
-            installments: DUE.map((day, index) =>
-                installmentRow({
-                    ...envelope(`i${index + 1}`),
-                    amount: 100,
-                    deletedAt: deleted.includes(`i${index + 1}`) ? NOW : null,
-                    dueDate: Date.parse(`${day}T00:00:00Z`),
-                    planId: "plan",
-                    sequence: index + 1,
-                })
-            ),
+            installments: [
+                ...(upfront
+                    ? [
+                          installmentRow({
+                              ...envelope("upfront"),
+                              amount: upfront,
+                              dueDate: Date.parse("2026-09-01T00:00:00Z"),
+                              planId: "plan",
+                              sequence: 0,
+                          }),
+                      ]
+                    : []),
+                ...DUE.map((day, index) =>
+                    installmentRow({
+                        ...envelope(`i${index + 1}`),
+                        amount: 100,
+                        deletedAt: deleted.includes(`i${index + 1}`) ? NOW : null,
+                        dueDate: Date.parse(`${day}T00:00:00Z`),
+                        planId: "plan",
+                        sequence: index + 1,
+                    })
+                ),
+            ],
             outsidePayments: outside.map(([amount, day], index) =>
                 outsidePaymentRow({
                     ...envelope(`out${index}`),
@@ -153,6 +177,24 @@ const onlyPlan = (ledger: ReturnType<typeof ledgerWith>) => {
 };
 
 describe("planViews", () => {
+    it("renumbers the surviving schedule after deletion without counting upfront", () => {
+        const view = onlyPlan(ledgerWith({ deleted: ["i2"], upfront: 25, outside: [[125, "2026-10-01"]] }));
+        expect(view.count).toBe(2);
+        expect(view.rows.map(({ id, sequence }) => [id, sequence])).toEqual([
+            ["upfront", 0],
+            ["i1", 1],
+            ["i3", 2],
+        ]);
+        expect(view.next).toMatchObject({ id: "i3", sequence: 2 });
+    });
+
+    it("deducts a late fee once on its installment even when partially covered", () => {
+        const view = onlyPlan(ledgerWith({ fees: [[5, "i2"]], transfers: [[160, "2026-11-01"]] }));
+        expect(view.left).toBe(145);
+        expect(view.rows.map((row) => row.leftAfter)).toEqual([205, 100, 0]);
+        expect(view.next).toMatchObject({ remaining: 45, leftAfter: 100 });
+    });
+
     it("credits each row to the payment that finished covering it", () => {
         const view = onlyPlan(ledgerWith({ outside: [[50, "2026-11-02"]], transfers: [[150, "2026-10-01"]] }));
         expect(view.rows.map((row) => [row.status, row.paidFrom])).toEqual([
@@ -188,12 +230,6 @@ describe("planViews", () => {
         expect(view.left).toBe(200);
         expect(view.payments).toHaveLength(1);
         expect(view.payments[0]).toMatchObject({ amount: 100, day: "2026-10-15", from: "checking", id: "fund" });
-    });
-
-    it("keeps a pinned target only while it is still the row the plan pays next", () => {
-        const views = planViews(ledgerWith({ transfers: [[100, "2026-10-01"]] }));
-        expect(freshTarget(views, "plan", "i1")).toBeNull();
-        expect(freshTarget(views, "plan", "i2")?.id).toBe("i2");
     });
 });
 
@@ -332,6 +368,70 @@ describe("month strip", () => {
         );
         // Summed first, 0.0012 rounds to 0.001; rounding each at three decimals would read 0.002.
         expect(totals[0]).toMatchObject({ total: 0.001 });
+    });
+});
+
+describe("payment track", () => {
+    const trackRow = (
+        id: string,
+        sequence: number,
+        amount: number,
+        status: InstallmentView["status"],
+        covered: number,
+        fee = 0
+    ): InstallmentView => ({
+        ...installmentView(id, "2026-12-01", amount, sequence, fee),
+        covered,
+        owed: amount + fee,
+        remaining: amount + fee - covered,
+        status,
+    });
+
+    it("maps each scheduled installment to one equal segment and leaves upfront out", () => {
+        const track = planTrack({
+            rows: [
+                trackRow("upfront", 0, 60, "paid", 60),
+                trackRow("one", 1, 30, "paid", 30),
+                trackRow("two", 2, 30, "unpaid", 0),
+                trackRow("three", 3, 30, "unpaid", 0),
+            ],
+        });
+        expect(track.segments.map((segment) => segment.sequence)).toEqual([1, 2, 3]);
+        expect(track.coverage).toBeCloseTo(1 / 3);
+    });
+
+    it("fills a partial segment by covered over owed including its fee, without adding a fee segment", () => {
+        const track = planTrack({ rows: [trackRow("one", 1, 100, "partial", 55, 10)] });
+        expect(track.segments).toHaveLength(1);
+        expect(track.segments[0]?.fill).toBeCloseTo(0.5);
+        expect(track.coverage).toBeCloseTo(0.5);
+    });
+});
+
+describe("coming groups", () => {
+    const coming = (day: string): ComingRow => ({
+        plan: planView(day),
+        row: installmentView(`i-${day}`, day, 100, 1),
+    });
+
+    it("carries overdue rows forward once and keeps only the selected month below them", () => {
+        const rows = [coming("2026-12-15"), coming("2026-12-20"), coming("2027-01-15")];
+        const december = comingGroups(rows, "2026-12", "2026-12-19");
+        expect(december.map((group) => [group.key, group.rows.map(({ row }) => row.day)])).toEqual([
+            ["overdue", ["2026-12-15"]],
+            ["coming", ["2026-12-20"]],
+        ]);
+        const january = comingGroups(rows, "2027-01", "2026-12-19");
+        expect(january.map((group) => [group.key, group.rows.map(({ row }) => row.day)])).toEqual([
+            ["overdue", ["2026-12-15"]],
+            ["coming", ["2027-01-15"]],
+        ]);
+    });
+
+    it("leaves out a group with no rows", () => {
+        const rows = [coming("2026-12-20")];
+        expect(comingGroups(rows, "2026-12", "2026-12-19").map((group) => group.key)).toEqual(["coming"]);
+        expect(comingGroups(rows, "2027-02", "2026-12-19")).toEqual([]);
     });
 });
 
