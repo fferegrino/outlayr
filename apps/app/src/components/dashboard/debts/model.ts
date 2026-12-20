@@ -25,7 +25,7 @@ export interface Movement {
     accountId: string | null;
     /** Signed from your side, in the person's currency: positive when the money came from them. */
     amount: number;
-    /** Who owes after it, stated positive. */
+    /** Balance left after the movement, stated positive. */
     balance: number;
     day: string;
     id: string;
@@ -33,6 +33,9 @@ export interface Movement {
     note: string;
     /** Null for the opening balance, which lives on the account and cannot be deleted on its own. */
     rowId: string | null;
+    /** A payment reduces the previous balance even when it crosses zero. */
+    signal: number;
+    standing: Standing;
 }
 
 export interface Tally {
@@ -141,14 +144,21 @@ export function movementsOf(ledger: Ledger, person: PersonAccount): Movement[] {
     const flows = accountEntries(ledger, person.id, FIRST_DAY, LAST_DAY).toReversed();
     const out: Movement[] = [];
     let running = 0;
-    const push = (movement: Omit<Movement, "amount" | "balance" | "kind">, value: number, kind?: MovementKind) => {
+    const push = (
+        movement: Omit<Movement, "amount" | "balance" | "kind" | "signal" | "standing">,
+        value: number,
+        kind?: MovementKind
+    ) => {
         const before = settle(running, currency);
         running += value;
+        const amount = settle(-value, currency);
         out.push({
             ...movement,
-            amount: settle(-value, currency),
+            amount,
             balance: Math.abs(settle(running, currency)),
             kind: kind ?? verbOf(before, value),
+            signal: before === 0 ? Math.abs(amount) : -Math.sign(before) * amount,
+            standing: standingOf(running, currency),
         });
     };
     if (person.initialBalance !== 0) {
@@ -321,10 +331,14 @@ export function planLine(ledger: Ledger, row: AccountRow, movements: readonly Mo
                 decimals
             );
             const { standing } = progress;
+            // Pace moves daily, but nothing is behind until the plan's first payment day has passed.
+            const firstDue = firstDueDay(targetDay, startDay) < ledger.today;
             return [
                 {
                     behind:
-                        knownStart && standing && !standing.onPace && standing.against < 0 ? -standing.against : null,
+                        knownStart && firstDue && standing && !standing.onPace && standing.against < 0
+                            ? -standing.against
+                            : null,
                     endedOn: payoffEndedOn(start, startDay, movements, row.currency),
                     fraction: progress.fraction,
                     goal,
@@ -434,37 +448,61 @@ const sumMain = (values: readonly number[], currency: string) =>
         decimalsFor(currency)
     );
 
-interface WindowAsk {
+export interface DebtAsk {
+    /** The person or card account the ask belongs to, stable across steps and re-renders. */
+    accountId: string;
+    card: boolean;
     day: string | null;
     exact: boolean;
     /** Late catch-up asks carry a null day, so they count as late money wherever their plan's target sits. */
     late: boolean;
     name: string;
     owesYou: boolean;
+    /** Whether the ask is a payoff-plan row or a card installment row. */
+    source: "installment" | "plan";
     value: number;
 }
 
-/** The schedule rows that land in the window, as the dock draws them. */
-function windowAsks(ledger: Ledger, rows: readonly DueRow[], today: string, through: string): WindowAsk[] {
-    const asks: WindowAsk[] = [];
+/** The schedule rows that land in the window, as the rail draws them. Late first, then chronological. */
+export function debtAsks(
+    ledger: Ledger,
+    rows: readonly DueRow[],
+    today: string,
+    days: number = PAY_WINDOW_DAYS
+): DebtAsk[] {
+    return scheduleWindowAsks(ledger, rows, today, addDays(today, days)).toSorted(
+        (a, b) =>
+            Number(b.late) - Number(a.late) ||
+            (a.day ?? "9999-99-99").localeCompare(b.day ?? "9999-99-99", "en") ||
+            a.name.localeCompare(b.name, "en") ||
+            a.accountId.localeCompare(b.accountId, "en")
+    );
+}
+
+function scheduleWindowAsks(ledger: Ledger, rows: readonly DueRow[], today: string, through: string): DebtAsk[] {
+    const asks: DebtAsk[] = [];
     for (const row of rows) {
-        const { currency } = row.account.account;
+        const { account } = row.account;
+        const { currency } = account;
         const schedule = debtSchedule(row, today);
         if (schedule === null) {
             // A card without a payoff plan still bills its installments; one with a plan already counts them.
             if (row.account.card) {
-                for (const plan of plansOn(ledger, row.account.account.id)) {
+                for (const plan of plansOn(ledger, account.id)) {
                     for (const payment of plan.rows) {
                         if (payment.remaining <= 0 || payment.day > through) {
                             continue;
                         }
                         const main = inMain(ledger, payment.remaining, plan.currency);
                         asks.push({
+                            accountId: account.id,
+                            card: true,
                             day: payment.day,
                             exact: main.exact,
                             late: payment.day < today,
-                            name: row.account.account.name,
+                            name: account.name,
                             owesYou: false,
+                            source: "installment",
                             value: main.value,
                         });
                     }
@@ -479,11 +517,14 @@ function windowAsks(ledger: Ledger, rows: readonly DueRow[], today: string, thro
             }
             const main = inMain(ledger, payment.amount, currency);
             asks.push({
+                accountId: account.id,
+                card: row.account.card,
                 day: payment.day,
                 exact: main.exact,
                 late,
-                name: row.account.account.name,
+                name: account.name,
                 owesYou: row.account.standing === "owesYou",
+                source: "plan",
                 value: main.value,
             });
         }
@@ -498,7 +539,7 @@ export function payWindow(
     today: string,
     days: number = PAY_WINDOW_DAYS
 ): PayWindow {
-    const asks = windowAsks(ledger, rows, today, addDays(today, days));
+    const asks = debtAsks(ledger, rows, today, days);
     const pay = asks.filter((ask) => !ask.owesYou);
     const get = asks.filter((ask) => ask.owesYou);
     const [next] = get
@@ -531,41 +572,6 @@ export function payWindow(
             ),
         },
     };
-}
-
-/** The next scheduled payment across every open debt, named for the page bar. */
-export function nextPayment(rows: readonly DueRow[], today: string): { day: string; name: string } | null {
-    let ahead: { day: string; name: string } | null = null;
-    let past: { day: string; name: string } | null = null;
-    for (const row of rows) {
-        const schedule = debtSchedule(row, today);
-        if (schedule === null) {
-            continue;
-        }
-        const { name } = row.account.account;
-        for (const payment of schedule.rows) {
-            if (payment.day === null) {
-                continue;
-            }
-            const shown = { day: payment.day, name };
-            if (payment.day >= today) {
-                if (
-                    ahead === null ||
-                    payment.day < ahead.day ||
-                    (payment.day === ahead.day && name.localeCompare(ahead.name, "en") < 0)
-                ) {
-                    ahead = shown;
-                }
-            } else if (
-                past === null ||
-                payment.day < past.day ||
-                (payment.day === past.day && name.localeCompare(past.name, "en") < 0)
-            ) {
-                past = shown;
-            }
-        }
-    }
-    return ahead ?? past;
 }
 
 /** What a Pay action offers: the plan's next ask, or the whole balance when nothing is scheduled. */

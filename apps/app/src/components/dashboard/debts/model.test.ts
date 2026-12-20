@@ -3,16 +3,16 @@ import { ledgerGlance } from "@outlayr/money/ledger-view";
 import { describe, expect, it } from "vite-plus/test";
 
 import { prepareLedger } from "../../../lib/dashboard-series-ledger";
-import { accountRow, docOf, ledgerBooks, outsideMoveRow } from "../../../lib/test-ledger";
+import { accountRow, docOf, ledgerBooks, outsideMoveRow, transactionRow } from "../../../lib/test-ledger";
 import { accountRows } from "../accounts/model";
 import type { AccountRow } from "../accounts/model";
 import {
+    debtAsks,
     debtSchedule,
     debtsModel,
     dueBucket,
     dueGroups,
     dueRows,
-    nextPayment,
     payWindow,
     payoffEndedOn,
     planLine,
@@ -54,7 +54,11 @@ const move = (localId: string, verb: DebtVerb, amount: number, date: string) => 
     return outsideMoveRow({ ...envelope(localId), ...result.fields });
 };
 
-function elena(moves: ReturnType<typeof move>[], goals: readonly Doc<"savingsGoals">[] = []) {
+function elena(
+    moves: ReturnType<typeof move>[],
+    goals: readonly Doc<"savingsGoals">[] = [],
+    transactions: readonly Doc<"transactions">[] = []
+) {
     const books = ledgerBooks({
         accounts: [
             accountRow({
@@ -68,6 +72,7 @@ function elena(moves: ReturnType<typeof move>[], goals: readonly Doc<"savingsGoa
         appMeta: [{ key: "timeZone", value: "UTC" }],
         outsideMoves: moves,
         savingsGoals: goals,
+        transactions,
     });
     const ledger = prepareLedger(books, NOW);
     return { ledger, model: debtsModel(ledger, accountRows(ledger, ledgerGlance(books, NOW))) };
@@ -93,6 +98,16 @@ describe("debts model", () => {
             side: "youOwe",
             since: "2026-06-30",
         });
+    });
+
+    it("keeps the side of each balance when a movement crosses zero", () => {
+        const date = Date.parse("2026-10-24T12:00:00Z");
+        const purchase = transactionRow({ accountId: "elena", amount: 150, date, day: date, localId: "purchase" });
+        const { model } = elena([move("loan", "lent", 100, "2026-10-12T12:00:00Z")], [], [purchase]);
+        expect(model.youOwe[0]?.facts.movements).toMatchObject([
+            { balance: 50, kind: "boughtOnCredit", signal: -150, standing: "youOwe" },
+            { balance: 100, signal: 100, standing: "owesYou" },
+        ]);
     });
 
     it("labels money back from someone who owed you as got paid back, and dates a settled debt by its last payment", () => {
@@ -241,7 +256,6 @@ describe("due dates", () => {
             day
         );
         expect(payWindow(ledger, rows, day, 30).pay).toEqual({ count: 1, exact: true, late: 0, total: 300 });
-        expect(nextPayment(rows, day)).toEqual({ day: "2026-01-10", name: "Elena" });
     });
 
     it("marks the window unknown when one of its amounts has no rate", () => {
@@ -293,6 +307,30 @@ describe("due dates", () => {
             "Ana",
             "Luis",
         ]);
+    });
+
+    it("exposes the window asks with a stable account id, late first and chronological, and totals read off them", () => {
+        const rows = dueRows(
+            ledger,
+            [
+                row("Later", 200, "youOwe", { perMonth: 50, start: "2026-12-01", target: "2027-06-30" }),
+                row("Late", 120, "owesYou", { perMonth: 120, start: "2026-11-01", target: "2026-12-02" }),
+                row("Ana", 120, "owesYou", { perMonth: 60, start: "2026-11-01", target: "2026-12-20" }),
+            ],
+            today
+        );
+        const asks = debtAsks(ledger, rows, today);
+        expect(asks.map((ask) => [ask.accountId, ask.owesYou, ask.late, ask.source, ask.value])).toStrictEqual([
+            ["Late", true, true, "plan", 120],
+            ["Ana", true, false, "plan", 120],
+            ["Later", false, false, "plan", 50],
+        ]);
+        const window = payWindow(ledger, rows, today);
+        expect(window.get.total).toBe(asks.filter((ask) => ask.owesYou).reduce((total, ask) => total + ask.value, 0));
+        expect(window.pay.total).toBe(asks.filter((ask) => !ask.owesYou).reduce((total, ask) => total + ask.value, 0));
+        expect(window.get.late).toBe(
+            asks.filter((ask) => ask.owesYou && ask.late).reduce((total, ask) => total + ask.value, 0)
+        );
     });
 
     it("orders the dock by who owes exactly as the table groups it", () => {
@@ -560,6 +598,42 @@ describe("plan pace", () => {
             }),
         ],
     });
+
+    it.each(["2026-12-20", "2026-12-24", "2026-12-31"])(
+        "does not call a single payment due %s behind on Dec 20",
+        (target) => {
+            const at = Date.parse("2026-12-20T12:00:00Z");
+            const created = Date.parse("2026-12-10T12:00:00Z");
+            const [plan] = books.savingsGoals;
+            if (!plan) {
+                throw new Error("missing plan");
+            }
+            const current = ledgerBooks({
+                ...books,
+                accounts: [
+                    accountRow({
+                        localId: "elena",
+                        kind: "person",
+                        name: "Elena",
+                        initialBalance: -600,
+                        initialBalanceDate: created,
+                    }),
+                ],
+                savingsGoals: [{ ...plan, dateCreated: created, targetDate: Date.parse(`${target}T12:00:00Z`) }],
+            });
+            const ledger = prepareLedger(current, at);
+            const model = debtsModel(ledger, accountRows(ledger, ledgerGlance(current, at)));
+            const [due] = dueRows(ledger, model.youOwe, ledger.today);
+            if (!due) {
+                throw new Error("missing debt");
+            }
+            expect(due.account.line?.behind).toBeNull();
+            expect(debtSchedule(due, ledger.today)?.rows).toStrictEqual([
+                { amount: 600, balance: 0, catchUp: false, day: target },
+            ]);
+        }
+    );
+
     const paceIn = (tz: string) => {
         const before = process.env.TZ;
         process.env.TZ = tz;
