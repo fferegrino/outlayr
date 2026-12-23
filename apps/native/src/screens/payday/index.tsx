@@ -17,7 +17,7 @@ import { useLedgerZone } from "@/data/ledger-zone";
 import { useRunway } from "@/data/runway";
 import { useNow } from "@/data/use-now";
 import { minorUnitsFor, roundToMinorUnits } from "@/domain/money";
-import { numpadToNumber } from "@/domain/numpad";
+import { numberToNumpad, numpadToNumber } from "@/domain/numpad";
 import { DEFAULT_PATTERN, payDates, paydaysFrom, twiceOn } from "@/domain/payday";
 import type { PayPattern } from "@/domain/payday";
 import { useAccessibilityTextSize } from "@/hooks/use-accessibility-text-size";
@@ -35,13 +35,14 @@ import { useMaterialColors } from "@/theme/use-material-colors";
 import { PaydayFooter } from "./components/payday-footer";
 import { PaydayNext } from "./components/payday-next";
 import { PaydaySentenceBlock } from "./components/payday-sentence-block";
-import type { PaydayRhythmParam } from "./types";
+import type { PaydayPrefill, PaydayRhythmParam } from "./types";
 
-export type { PaydayRhythmParam } from "./types";
+export type { PaydayPrefill, PaydayRhythmParam } from "./types";
 
 export interface PaydayScreenProps {
     onDirtyChange: (dirty: boolean) => void;
     onDone: () => void;
+    prefill?: PaydayPrefill | null;
     rhythm: PaydayRhythmParam;
 }
 
@@ -49,12 +50,13 @@ function initialPattern(rhythm: PaydayRhythmParam): PayPattern {
     return rhythm === "varies" ? DEFAULT_PATTERN.monthly : DEFAULT_PATTERN[rhythm];
 }
 
-function defaultNextIndex(pattern: PayPattern, today: Date, zone: LedgerZone, calendar: ZonedCalendar): number {
-    const count = pattern.kind === "fortnightly" ? 2 : 3;
-    const dates = payDates(pattern, today, count, zone);
+/** Three, so every other week still reaches a payday two weeks from today. */
+const NEXT_CHOICES = 3;
+
+function defaultNext(pattern: PayPattern, today: Date, zone: LedgerZone, calendar: ZonedCalendar): Date {
+    const dates = payDates(pattern, today, NEXT_CHOICES, zone);
     const todayKey = calendar.dayKey(today.getTime());
-    const index = dates.findIndex((date) => calendar.dayKey(date.getTime()) > todayKey);
-    return index === -1 ? 0 : index;
+    return dates.find((date) => calendar.dayKey(date.getTime()) > todayKey) ?? today;
 }
 
 function palette(android: boolean, colors: ReturnType<typeof useColors>, m3: ReturnType<typeof useMaterialColors>) {
@@ -64,7 +66,7 @@ function palette(android: boolean, colors: ReturnType<typeof useColors>, m3: Ret
     };
 }
 
-export function PaydayScreen({ onDirtyChange, onDone, rhythm }: PaydayScreenProps) {
+export function PaydayScreen({ onDirtyChange, onDone, prefill = null, rhythm }: PaydayScreenProps) {
     const db = useDatabase();
     const t = useTranslation();
     const zone = useLedgerZone(db);
@@ -84,14 +86,29 @@ export function PaydayScreen({ onDirtyChange, onDone, rhythm }: PaydayScreenProp
     const { height } = useWindowDimensions();
     const android = Platform.OS === "android";
 
-    const [mode, setMode] = useState<"pattern" | "varies">(rhythm === "varies" ? "varies" : "pattern");
-    const [pattern, setPattern] = useState<PayPattern>(() => initialPattern(rhythm));
+    const startingPattern = prefill?.pattern ?? initialPattern(rhythm);
+    const [mode, setMode] = useState<"pattern" | "varies">(() =>
+        prefill === null && rhythm === "varies" ? "varies" : "pattern"
+    );
+    const [pattern, setPattern] = useState<PayPattern>(() => startingPattern);
     const included = runway.accounts.filter((row) => row.included);
     const defaultAccountId = included.find((row) => row.group === "spending")?.id ?? null;
-    const [accountId, setAccountId] = useState<string | null>(defaultAccountId);
-    const [pickedCurrency, setPickedCurrency] = useState<string | null>(null);
-    const [amountText, setAmountText] = useState("");
-    const [nextIndex, setNextIndex] = useState(() => defaultNextIndex(initialPattern(rhythm), today, zone, calendar));
+    const [accountId, setAccountId] = useState<string | null>(() => {
+        if (prefill === null) {
+            return defaultAccountId;
+        }
+        if (prefill.accountId === null) {
+            return null;
+        }
+        return included.some((row) => row.id === prefill.accountId) ? prefill.accountId : defaultAccountId;
+    });
+    const [pickedCurrency, setPickedCurrency] = useState<string | null>(() => prefill?.currency ?? null);
+    const [amountText, setAmountText] = useState(() =>
+        prefill === null ? "" : numberToNumpad(prefill.amount, minorUnitsFor(prefill.currency))
+    );
+    const [pickedNext, setPickedNext] = useState(() =>
+        prefill === null ? defaultNext(startingPattern, today, zone, calendar) : new Date(prefill.next)
+    );
     const [onceDate, setOnceDate] = useState<Date | null>(null);
     const [flagged, setFlagged] = useState<"amount" | "date" | null>(null);
     const [failure, setFailure] = useState<string | null>(null);
@@ -107,10 +124,15 @@ export function PaydayScreen({ onDirtyChange, onDone, rhythm }: PaydayScreenProp
     const amount = numpadToNumber(amountText);
     const scale = 10 ** minorUnits;
     const hasMinorUnits = minorUnits > 0 && Math.round(amount * scale) % scale !== 0;
-    const nextChoices =
-        mode === "pattern" ? payDates(pattern, today, pattern.kind === "fortnightly" ? 2 : 3, zone) : [];
-    const resolvedNextIndex = nextChoices.length === 0 ? 0 : Math.min(nextIndex, nextChoices.length - 1);
-    const nextDate = nextChoices[resolvedNextIndex] ?? today;
+    const nextChoices = mode === "pattern" ? payDates(pattern, today, NEXT_CHOICES, zone) : [];
+    const indexOfDay = (day: Date) =>
+        nextChoices.findIndex((date) => calendar.dayKey(date.getTime()) === calendar.dayKey(day.getTime()));
+    // The picked day passes when the question stays open over midnight, so its later paydays stand in, in phase.
+    const nextIndex =
+        paydaysFrom(pattern, pickedNext, NEXT_CHOICES, zone)
+            .map(indexOfDay)
+            .find((index) => index !== -1) ?? indexOfDay(defaultNext(pattern, today, zone, calendar));
+    const nextDate = nextChoices[nextIndex] ?? today;
     const upcoming = mode === "pattern" ? paydaysFrom(pattern, nextDate, 3, zone) : [];
     const currentRhythm: PaydayRhythmParam = mode === "varies" ? "varies" : pattern.kind;
     const { hairline, surfaceClass } = palette(android, colors, m3);
@@ -157,7 +179,7 @@ export function PaydayScreen({ onDirtyChange, onDone, rhythm }: PaydayScreenProp
 
     const setNextPattern = (next: PayPattern) => {
         setPattern(next);
-        setNextIndex(defaultNextIndex(next, today, zone, calendar));
+        setPickedNext(defaultNext(next, today, zone, calendar));
     };
 
     const chooseRhythm = (next: PaydayRhythmParam) => {
@@ -198,9 +220,10 @@ export function PaydayScreen({ onDirtyChange, onDone, rhythm }: PaydayScreenProp
     };
 
     const chooseNext = (index: number) => {
-        if (index !== resolvedNextIndex) {
+        const picked = nextChoices[index];
+        if (picked !== undefined && index !== nextIndex) {
             edit();
-            setNextIndex(index);
+            setPickedNext(picked);
         }
     };
 
@@ -260,9 +283,10 @@ export function PaydayScreen({ onDirtyChange, onDone, rhythm }: PaydayScreenProp
         savePayday({
             accountId: account?.id ?? null,
             amount: rounded,
+            categoryId: prefill?.categoryId,
             currency,
             db,
-            name: t("payday.title"),
+            name: prefill?.name ?? t("payday.title"),
             next: mode === "varies" ? (onceDate ?? today) : nextDate,
             pattern: mode === "varies" ? null : pattern,
         });
@@ -284,7 +308,7 @@ export function PaydayScreen({ onDirtyChange, onDone, rhythm }: PaydayScreenProp
                 choices={nextChoices}
                 hairline={hairline}
                 onPick={chooseNext}
-                selectedIndex={resolvedNextIndex}
+                selectedIndex={nextIndex}
                 upcoming={upcoming}
                 zone={zone}
             />
